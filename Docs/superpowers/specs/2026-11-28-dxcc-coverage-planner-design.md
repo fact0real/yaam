@@ -52,6 +52,7 @@ The operator chose the independent exact-code watchlist and live spot notificati
 - Normalize the QSO band through the existing statistics band normalizer. `All Bands` means any eligible QSO; a selected band such as 30 m means a QSO on that band. Confirmation is shown separately and does not determine whether an entity is worked.
 - Persist the watchlist as a set of ADIF codes in ordinary app preferences. No database migration is needed.
 - Evaluate only newly received DX Cluster spots in the live spot ingestion path, resolve the callsign to a DXCC code with the shared resolver, and notify when that code is selected. Do not notify for the old spot history when reconnecting or reopening a view.
+- At notification receipt, ignore a spot whose cluster timestamp is more than 15 minutes old or over two minutes in the future, so reconnect backlogs and invalid clocks do not masquerade as live opportunities.
 - Include callsign, DXCC entity, band, mode, and frequency in the banner. Suppress duplicate spot IDs and apply a per-entity cooldown to avoid repeated banners from a stream of the same entity; the first matching spot remains immediate. Reuse the existing native-notification preference and macOS authorization behavior.
 
 ## Accessibility and layout

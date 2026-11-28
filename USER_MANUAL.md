@@ -64,6 +64,9 @@
 23. [Lab599 Discovery TX-500: USB-C Integration (Digital & Morse Modes)](#23-lab599-discovery-tx-500-usb-c-integration-digital--morse-modes)
 24. [Xiegu X6100: USB-C Integration (Digital & Morse Modes)](#24-xiegu-x6100-usb-c-integration-digital--morse-modes)
 25. [Multi-Rig FT8 Cluster: Multi-Transceiver Operation (SO2R / SO3R)](#25-multi-rig-ft8-cluster-multi-transceiver-operation-so2r--so3r)
+26. [POTA & SOTA Field Operations Hub](#26-pota--sota-field-operations-hub)
+27. [Digital Callsign Monitor & Real-Time Activity Tracker (HamTracker)](#27-digital-callsign-monitor--real-time-activity-tracker-hamtracker)
+28. [DXCC Coverage Planner & Live Entity Spot Alerts](#28-dxcc-coverage-planner--live-entity-spot-alerts)
 
 ---
 
@@ -919,3 +922,11 @@ Older YAAM builds cannot acquire a new updater retroactively. Install the update
 **Confirmed (all sources)** combines LoTW, QRZ, eQSL and paper/direct evidence. **QRZ-confirmed DXCC** uses only QRZ confirmation fields in the active local log. QRZ's website uses its own logbook, so different contact sets or sync state can still produce different totals. Use **Reconcile** to compare confirmation history; no counter is adjusted to imitate an external total. The status below the badges shows how many contacts were identified without DXCC codes and how many remain unresolved. **Review N DXCC issues…** lists conflicting/invalid/deleted identities and opens the original record in the Log Table for review.
 
 **Russia labels:** explicit DXCC 15 and 54 are shown as **Asiatic Russia** and **European Russia** in statistics, the log and station workspace. Bundled CTY exact-call exceptions and operating prefixes handle generic Russia records without DXCC. Kaliningrad and Franz Josef Land retain their own entities. An ambiguous or contradictory identity stays unresolved rather than being assigned a continent by guesswork.
+
+## 28. DXCC Coverage Planner & Live Entity Spot Alerts
+
+Open **Statistics → DXCC Planner** to see the active log's worked and needed DXCC entities. Choose a continent or **Islands**, then a band such as **30 m**. **Worked** counts entities with at least one QSO on the selected band; **Needed** lists entities without a QSO on that band. A needed entity marked **ATNO** has no logged QSO on any band; **Worked on other bands** means it is only missing on the selected band. Confirmation is shown separately and does not change worked status. Search narrows the list by entity name.
+
+The **Islands** choice is an additional grouping view. Island entities remain in their DXCC continent too, and the same entity retains the same worked status in both views. The planner uses the active log and the app's DXCC identity resolution; it does not alter ADIF records.
+
+Use the bell on an entity row to add or remove a live spot alert. The selection is saved across restarts. While YAAM is open and connected to a DX Cluster, a new matching spot can trigger a macOS notification with the callsign, entity, band, mode, and frequency. Alerts use the existing **DX Cluster system notifications** preference and require macOS notification permission. Repeated alerts for the same entity are limited to one every ten minutes; spots older than 15 minutes are ignored as stale.

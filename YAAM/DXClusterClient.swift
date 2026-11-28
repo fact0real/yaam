@@ -939,6 +939,12 @@ final class DXClusterClient: ObservableObject {
         spots = Array(updated.prefix(800))
         lastMessage = "\(receivedSpotCount) spots received"
 
+        for spot in batch {
+            Task { @MainActor in
+                DXCCSpotAlertStore.shared.processIncoming(spot)
+            }
+        }
+
         // P1: Automatically feed live spots into graphical BandmapEngine
         for spot in batch {
             BandmapEngine.shared.addSpot(
