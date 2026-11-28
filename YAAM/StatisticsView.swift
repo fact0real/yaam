@@ -125,7 +125,7 @@ struct StatisticsView: View {
         let stats = currentSnapshot
 
         return Group {
-            if selectedTab == 4 || selectedTab == 6 {
+            if selectedTab == 4 || selectedTab == 6 || selectedTab == 8 {
                 statisticsContent(stats: stats)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -595,21 +595,27 @@ struct StatisticsView: View {
                     records: appState.qsoRecords,
                     onShowInLog: showRecordInLog
                 )
-            } else {
+            } else if selectedTab == 7 {
                 VisualAnalyticsView(
                     records: appState.qsoRecords,
                     onShowInLog: showRecordInLog
+                )
+            } else {
+                StatisticsDXCCPlannerView(
+                    entities: stats.dxccPlannerEntities,
+                    hasActiveLog: stats.totalQSOCount > 0,
+                    alertStore: DXCCSpotAlertStore.shared
                 )
             }
             
             }
             .frame(
-                minHeight: selectedTab == 4 || selectedTab == 6 ? 0 : 520,
-                maxHeight: selectedTab == 4 || selectedTab == 6 ? .infinity : nil
+                minHeight: selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? 0 : 520,
+                maxHeight: selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? .infinity : nil
             )
 
             if !isEmbeddedInTab {
-                if selectedTab != 4 && selectedTab != 6 {
+                if selectedTab != 4 && selectedTab != 6 && selectedTab != 8 {
                     Spacer()
                 }
                 Divider()
@@ -635,6 +641,7 @@ struct StatisticsView: View {
             Text("Progress").tag(5)
             Text("Activity Matrix").tag(6)
             Text("Visual Analytics").tag(7)
+            Text("DXCC Planner").tag(8)
         }
         .labelsHidden()
     }
@@ -2297,6 +2304,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
     let countryStatistics: [CountryStatModel]
     let unconfirmedBandCountryStatistics: [UnconfirmedBandCountryStatModel]
     let countryBandCoverage: [CountryBandCoverage]
+    let dxccPlannerEntities: [DXCCPlannerEntity]
     let progressSummary: ConfirmedProgressSummary
 
     static let empty = StatisticsSnapshot(
@@ -2319,6 +2327,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
         countryStatistics: [],
         unconfirmedBandCountryStatistics: [],
         countryBandCoverage: [],
+        dxccPlannerEntities: DXCCPlannerCoverageBuilder.make(records: []),
         progressSummary: ConfirmedProgressSummary(
             todayCount: 0,
             weekCount: 0,
@@ -2400,6 +2409,8 @@ nonisolated struct StatisticsSnapshot: Sendable {
         guard !Task.isCancelled else { return .empty }
         let progressSummary = ConfirmedProgressAnalyzer.makeSummary(records: records, ownerRankData: ownerRankData)
         guard !Task.isCancelled else { return .empty }
+        let dxccPlannerEntities = DXCCPlannerCoverageBuilder.make(records: records)
+        guard !Task.isCancelled else { return .empty }
         return StatisticsSnapshot(
             totalQSOCount: totalCount,
             confirmedCount: confirmedCount,
@@ -2426,6 +2437,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
             countryStatistics: countryStatistics,
             unconfirmedBandCountryStatistics: unconfirmedStatistics,
             countryBandCoverage: opportunityIndex.countryBandCoverage,
+            dxccPlannerEntities: dxccPlannerEntities,
             progressSummary: progressSummary
         )
     }
