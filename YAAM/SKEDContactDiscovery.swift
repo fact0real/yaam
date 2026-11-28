@@ -24,7 +24,7 @@ nonisolated enum SKEDContactDiscovery {
     }
 
     static func loggedContacts(rows: [[String: String]], stationCallsign: String,
-                               resolve: @Sendable (String, String) -> SKEDCountryOption,
+                               resolve: @Sendable ([String: String]) -> SKEDCountryOption,
                                bandForFrequency: @Sendable (String) -> String?) -> ([SKEDDiscoveryContact], [SKEDCountryOption]) {
         var history: [String: Set<String>] = [:]
         var byCall: [String: SKEDDiscoveryContact] = [:]
@@ -46,7 +46,7 @@ nonisolated enum SKEDContactDiscovery {
                         countryName: previous.countryName, workedBands: [], sources: ["Your log"])
                 }
             } else {
-                let country = resolve(call, fields["COUNTRY"] ?? "")
+                let country = resolve(fields)
                 countries[country.iso] = country
                 byCall[call] = SKEDDiscoveryContact(operatorInfo: item, countryISO: country.iso,
                     countryName: country.serviceName, workedBands: [], sources: ["Your log"])

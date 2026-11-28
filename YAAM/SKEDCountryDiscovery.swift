@@ -6,7 +6,7 @@ nonisolated struct SKEDCountryBandHistory: Sendable {
     var unresolvedCount = 0
 
     static func make(rows: [[String: String]], stationCallsign: String,
-                     resolve: @Sendable (String, String) -> SKEDCountryOption,
+                     resolve: @Sendable ([String: String]) -> SKEDCountryOption,
                      bandForFrequency: @Sendable (String) -> String?) -> Self {
         var result = Self()
         var resolved: [String: String] = [:]
@@ -14,11 +14,11 @@ nonisolated struct SKEDCountryBandHistory: Sendable {
             let call = (fields["CALL"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard call != stationCallsign.uppercased() || call.isEmpty else { continue }
             let name = (fields["COUNTRY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let cacheKey = "\(call)|\(name)"
+            let cacheKey = "\(call)|\(name)|\(fields["DXCC"] ?? "")"
             let iso: String
             if let cached = resolved[cacheKey] { iso = cached }
             else {
-                iso = resolve(call, name).iso.lowercased()
+                iso = resolve(fields).iso.lowercased()
                 resolved[cacheKey] = iso
             }
             guard !iso.isEmpty, iso != "--", iso != "??" else { result.unresolvedCount += 1; continue }
@@ -37,7 +37,7 @@ nonisolated struct SKEDCountryBandHistory: Sendable {
 }
 
 nonisolated enum SKEDCountryLoadStatus: Sendable {
-    case loading, complete, partial, failed, stopped, suggested
+    case loading, complete, partial, failed, stopped, suggested, unavailable
 
     var title: String {
         switch self {
@@ -47,6 +47,7 @@ nonisolated enum SKEDCountryLoadStatus: Sendable {
         case .failed: return "Directory unavailable"
         case .stopped: return "Search stopped"
         case .suggested: return "Suggestions loaded"
+        case .unavailable: return "No dedicated ranked directory"
         }
     }
 }
@@ -60,6 +61,7 @@ nonisolated struct SKEDCountrySuggestions: Identifiable, Sendable {
 
 nonisolated enum SKEDCountryDiscovery {
     static func flag(for iso: String) -> String {
+        if let entity = SKEDEntityCatalog.entity(for: iso) { return entity.flag }
         let canonical = SKEDCountryPresentation.canonicalISO(iso)
         let code = canonical == "bq1" ? "BQ" : canonical.uppercased()
         guard code == "XK" || Locale.Region.isoRegions.contains(where: { $0.identifier == code }),
@@ -102,8 +104,8 @@ nonisolated enum SKEDCountryDiscovery {
 }
 
 nonisolated enum SKEDDiscoveryLogInput {
-    static let fields = ["CALL", "COUNTRY", "BAND", "FREQ", "NAME", "EMAIL", "QSO_DATE", "TIME_ON"]
-    static let historyFields = ["CALL", "COUNTRY", "BAND", "FREQ", "QSO_DATE", "TIME_ON"]
+    static let fields = ["CALL", "COUNTRY", "DXCC", "BAND", "FREQ", "NAME", "EMAIL", "QSO_DATE", "TIME_ON"]
+    static let historyFields = ["CALL", "COUNTRY", "DXCC", "BAND", "FREQ", "QSO_DATE", "TIME_ON"]
     static func matches(_ lhs: [[String: String]], _ rhs: [[String: String]], historyOnly: Bool = false) -> Bool {
         guard lhs.count == rhs.count else { return false }
         let relevant = historyOnly ? historyFields : fields

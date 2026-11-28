@@ -25,8 +25,8 @@ import Foundation
             ["CALL": "SELF", "COUNTRY": "Italy", "BAND": "10m"],
             ["CALL": "UNKNOWN", "COUNTRY": "Unknown", "BAND": "10m"]
         ]
-        let history = SKEDCountryBandHistory.make(rows: rows, stationCallsign: "SELF", resolve: { _, country in
-            switch country {
+        let history = SKEDCountryBandHistory.make(rows: rows, stationCallsign: "SELF", resolve: { fields in
+            switch fields["COUNTRY"] ?? "" {
             case "France": return france
             case "Germany": return germany
             case "Spain": return spain
@@ -37,6 +37,14 @@ import Foundation
         precondition(history.worked["fr"] == ["10m"] && history.worked["de"] == ["20m"])
         precondition(history.worked["es"] == ["10m"])
         precondition(history.missingBandCounts["it"] == 1 && history.unresolvedCount == 1)
+        let splitHistory = SKEDCountryBandHistory.make(rows: [
+            ["CALL": "CE1A", "COUNTRY": "Chile", "DXCC": "112", "BAND": "20m"],
+            ["CALL": "CE1A", "COUNTRY": "Chile", "DXCC": "47", "BAND": "15m"]
+        ], stationCallsign: "SELF", resolve: { fields in
+            .init(iso: "dxcc:\(fields["DXCC"] ?? "")", regionID: "sam", serviceName: "DXCC")
+        }, bandForFrequency: { _ in nil })
+        precondition(splitHistory.worked["dxcc:112"] == ["20m"])
+        precondition(splitHistory.worked["dxcc:47"] == ["15m"], "Distinct DXCC codes must not share a cached country match")
         let countries = [france, germany, spain, italy]
         precondition(history.targets(countries: countries, bands: ["10m"], unworkedOnly: true).map(\.iso) == ["de", "it"])
         precondition(history.targets(countries: countries, bands: ["20m"], unworkedOnly: true).map(\.iso) == ["fr", "es", "it"])

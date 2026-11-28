@@ -29,6 +29,7 @@ import Foundation
             precondition(option.menuTitle == "\(flag) \(name)")
         }
         precondition(SKEDCountryDiscovery.flag(for: "zz") == "🌐", "Unknown provider codes must not generate broken flag glyphs")
+        precondition(SKEDCountryDiscovery.flag(for: SKEDEntityCatalog.entities.first { $0.name == "Easter Island" }!.id) == "🇨🇱")
         precondition(SKEDContactDiscovery.continent(for: .init(iso: "br", regionID: "sam", serviceName: "Brazil")) == "SA")
         let request = try SKEDPreparedDirectoryContract.request(countries: ["li", "gb"], token: "sample-token", userAgent: "Regression")
         precondition(request.url?.path == "/api/v1/sked-ready")

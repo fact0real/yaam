@@ -41,6 +41,8 @@ struct SKEDDirectoryView: View {
     @State private var pendingDiscovery: ([SKEDDiscoveryContact], Set<String>)?
     @State private var regionID = "me"
     @State private var countryISO = "ir"
+    @State private var showSouthAmericaEntities = false
+    @State private var southAmericaSearch = ""
     @State private var selectedUSState = ""
     @State private var geography: SKEDGeographyCatalog?
     @State private var geographyError: String?
@@ -89,7 +91,25 @@ struct SKEDDirectoryView: View {
         countryISO == "us" && !selectedUSState.isEmpty ? "state:\(selectedUSState.lowercased())" : countryISO
     }
 
+    private var selectedRegionalEntity: SKEDEntityCatalog.Entity? {
+        guard let selected = SKEDEntityCatalog.entity(for: countryISO),
+              SKEDEntityCatalog.regionName(for: regionID) == selected.region else { return nil }
+        return selected
+    }
+
+    private var directoryDestination: String? {
+        if let selectedRegionalEntity {
+            return SKEDEntityCatalog.directoryISO(for: selectedRegionalEntity, in: geography)
+        }
+        return destinationKey
+    }
+
+    private var destinationFlag: String {
+        selectedRegionalEntity?.flag ?? flagForCountryIso(countryISO == "bq1" ? "bq" : countryISO)
+    }
+
     private var destinationTitle: String {
+        if let selectedRegionalEntity { return selectedRegionalEntity.name }
         if countryISO == "us", let state = geography?.states.first(where: { $0.code == selectedUSState }) {
             return "\(state.name), United States"
         }
@@ -137,12 +157,12 @@ struct SKEDDirectoryView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
                     }
-                    if directory == nil && !isLoading {
+                    if directory == nil && !isLoading && directoryDestination != nil {
                         tokenControls
                     }
                     if let directory {
                         summary(directory)
-                        countryBandOverview(directory)
+                        countryBandOverview
                         if !selectedCallsigns.isEmpty {
                             selectedOperatorsBandBar(directory)
                         }
@@ -162,6 +182,12 @@ struct SKEDDirectoryView: View {
                                 }
                             }
                         }
+                    } else if let entity = selectedRegionalEntity, directoryDestination == nil {
+                        summary(nil)
+                        countryBandOverview
+                        ContentUnavailableView("No dedicated ranked directory", systemImage: "person.crop.rectangle.stack",
+                                               description: Text("QRZ Rank does not provide a separate directory for \(entity.name). The band history above uses this DXCC entity only."))
+                            .frame(maxWidth: .infinity, minHeight: 200)
                     } else if isLoading {
                         VStack(spacing: 14) {
                             ProgressView().controlSize(.large)
@@ -191,6 +217,12 @@ struct SKEDDirectoryView: View {
             loadSenderName()
         }
         .onChange(of: regionID) { _, newRegion in
+            if let entityRegion = SKEDEntityCatalog.regionName(for: newRegion) {
+                if selectedRegionalEntity == nil {
+                    countryISO = SKEDEntityCatalog.entities(in: entityRegion).first?.id ?? countryISO
+                }
+                return
+            }
             guard let geography, !geography.countries(in: newRegion).contains(where: { $0.iso == countryISO }) else { return }
             countryISO = newRegion == "na" ? "us" : geography.countries(in: newRegion).first?.iso ?? countryISO
         }
@@ -217,6 +249,9 @@ struct SKEDDirectoryView: View {
             selectedUSState = ""
             selectedCallsigns.removeAll()
             focusedCallsign = nil
+            directory = nil
+            countryActivity = .empty
+            operatorActivityByCallsign = [:]
             loadBandPlans()
         }
         .onChange(of: selectedUSState) { _, _ in
@@ -239,7 +274,7 @@ struct SKEDDirectoryView: View {
             if showDiscovery { await prepareDiscovery(refresh: true) }
         }
         .task(id: geographyRefreshID) { await loadGeography() }
-        .task(id: "\(destinationKey)-\(category)-\(refreshID)") { await load() }
+        .task(id: "\(destinationKey)-\(directoryDestination ?? "local")-\(category)-\(refreshID)") { await load() }
         .task(id: "\(destinationKey)-\(appState.qsoRecordsRevision)-\(directory?.operators.map(\.callsign).joined(separator: ",") ?? "")") {
             await updateCountryActivity()
         }
@@ -334,8 +369,8 @@ struct SKEDDirectoryView: View {
                 actions
             }
             VStack(alignment: .leading, spacing: 10) {
-                filters
-                actions
+                ScrollView(.horizontal, showsIndicators: false) { filters }
+                ScrollView(.horizontal, showsIndicators: false) { actions }
             }
         }
         .controlSize(.small)
@@ -354,23 +389,41 @@ struct SKEDDirectoryView: View {
                     }
                 } else {
                     Text("🕌 Middle East").tag("me")
+                    Text("🌎 South America").tag("sam")
                 }
             }
-            .frame(width: 225)
-            .disabled(geography == nil)
+            .frame(width: 205)
             if isLoadingGeography { ProgressView().controlSize(.small) }
 
-            Picker("Country", selection: $countryISO) {
-                if geography == nil {
-                    Text("🇮🇷 Iran · EP").tag("ir")
-                } else {
-                    ForEach(countryChoices) { country in
-                        Text(country.title).tag(country.iso)
+            if SKEDEntityCatalog.regionName(for: regionID) != nil {
+                Button {
+                    southAmericaSearch = ""
+                    showSouthAmericaEntities = true
+                } label: {
+                    HStack {
+                        Text("DXCC entity")
+                        Text("\(destinationFlag) \(destinationTitle)")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                    }
+                    .frame(width: 270, alignment: .leading)
+                }
+                .popover(isPresented: $showSouthAmericaEntities, arrowEdge: .bottom) {
+                    southAmericaEntityPicker
+                }
+            } else {
+                Picker("Country", selection: $countryISO) {
+                    if geography == nil {
+                        Text("🇮🇷 Iran · EP").tag("ir")
+                    } else {
+                        ForEach(countryChoices) { country in
+                            Text(country.title).tag(country.iso)
+                        }
                     }
                 }
+                .frame(width: 270)
+                .disabled(geography == nil)
             }
-            .frame(width: 285)
-            .disabled(geography == nil)
 
             if countryISO == "us" {
                 Picker("US state", selection: $selectedUSState) {
@@ -389,7 +442,48 @@ struct SKEDDirectoryView: View {
                 Text("Band slots").tag("band")
             }
             .frame(width: 190)
+            .disabled(directoryDestination == nil)
         }
+    }
+
+    private var southAmericaEntityPicker: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("\(SKEDEntityCatalog.regionName(for: regionID) ?? regionID) · \(SKEDEntityCatalog.entities(in: SKEDEntityCatalog.regionName(for: regionID) ?? regionID).count) DXCC entities")
+                .font(.headline)
+            TextField("Search entity", text: $southAmericaSearch)
+                .textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(SKEDEntityCatalog.entities(in: SKEDEntityCatalog.regionName(for: regionID) ?? regionID).filter {
+                        southAmericaSearch.isEmpty || $0.name.localizedStandardContains(southAmericaSearch)
+                    }) { entity in
+                        Button {
+                            countryISO = entity.id
+                            showSouthAmericaEntities = false
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(entity.flag).frame(width: 26)
+                                Text(entity.name).frame(maxWidth: .infinity, alignment: .leading)
+                                if entity.id == countryISO { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                if SKEDEntityCatalog.directoryISO(for: entity, in: geography) != nil {
+                                    Image(systemName: "person.2").foregroundStyle(.secondary)
+                                        .help("Ranked operator directory available")
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Text("People icon: ranked directory available. All entities show logbook band history.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 370, height: 460)
     }
 
     private var actions: some View {
@@ -454,7 +548,7 @@ struct SKEDDirectoryView: View {
             } label: {
                 Label("Sync QRZ", systemImage: "arrow.triangle.2.circlepath")
             }
-            .disabled(isLoading)
+            .disabled(isLoading || directoryDestination == nil)
             .help("Refresh the QRZ Rank directory; optionally enrich missing contact details through the configured lookup services")
         }
     }
@@ -491,14 +585,14 @@ struct SKEDDirectoryView: View {
         .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func summary(_ directory: SKEDDirectory) -> some View {
+    private func summary(_ directory: SKEDDirectory?) -> some View {
         HStack(spacing: 16) {
-            Text(flagForCountryIso(countryISO == "bq1" ? "bq" : countryISO))
+            Text(destinationFlag)
                 .font(.system(size: 36))
             VStack(alignment: .leading, spacing: 3) {
                 Text(destinationTitle)
                     .font(.title3.weight(.bold))
-                Text("\(directory.operators.count) ranked operators")
+                Text(directory.map { "\($0.operators.count) ranked operators" } ?? "DXCC entity · local log history")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -509,12 +603,14 @@ struct SKEDDirectoryView: View {
                 Text("\(countryActivity.confirmed.count) confirmed · \(countryActivity.qsoCount) QSOs")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            VStack(alignment: .trailing, spacing: 3) {
-                Text("\(directory.emailCount) / \(directory.operators.count)")
-                    .font(.headline.monospacedDigit())
-                Text("emails available")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if let directory {
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("\(directory.emailCount) / \(directory.operators.count)")
+                        .font(.headline.monospacedDigit())
+                    Text("emails available")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(16)
@@ -522,7 +618,7 @@ struct SKEDDirectoryView: View {
         .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.accentColor.opacity(0.18)))
     }
 
-    private func countryBandOverview(_ directory: SKEDDirectory) -> some View {
+    private var countryBandOverview: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("\(destinationTitle) · band history", systemImage: "waveform.path")
@@ -837,7 +933,9 @@ struct SKEDDirectoryView: View {
     }
 
     private func updateCountryActivity() async {
-        guard let directory, directory.countryISO.caseInsensitiveCompare(countryISO) == .orderedSame else {
+        let selectedEntity = selectedRegionalEntity
+        let rankingISO = directoryDestination
+        guard selectedEntity != nil || (directory != nil && directory?.countryISO.caseInsensitiveCompare(countryISO) == .orderedSame) else {
             countryActivity = .empty
             operatorActivityByCallsign = [:]
             isLoadingLogHistory = false
@@ -846,31 +944,36 @@ struct SKEDDirectoryView: View {
         isLoadingLogHistory = true
         let records = appState.qsoRecords
         let iso = countryISO
-        let destinationCountryKey = CountryNameNormalizer.canonicalKey(directory.countryName)
+        let destinationCountryKey = CountryNameNormalizer.canonicalKey(directory?.countryName ?? "")
         let stateCode = selectedUSState
         let stateName = geography?.states.first(where: { $0.code == stateCode })?.name.lowercased() ?? ""
-        let callsigns = Set(directory.operators.map { $0.callsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() })
+        let callsigns = Set((directory?.operators ?? []).map { $0.callsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() })
         let result = await Task.detached(priority: .utility) {
             var countryByCall: [String: String] = [:]
             var entries: [SKEDLogBandEntry] = []
             var operatorEntries: [SKEDOperatorLogBandEntry] = []
             for record in records {
                 let call = (record.fields["CALL"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                let country = record.fields["COUNTRY"] ?? ""
-                let key = "\(call)|\(country)"
-                let resolvedISO: String
-                if let cached = countryByCall[key] {
-                    resolvedISO = cached
+                let countryMatches: Bool
+                if let selectedEntity {
+                    countryMatches = LogDXCCEntity.resolve(record.fields).entity?.code == selectedEntity.code
                 } else {
-                    let loggedNameKey = CountryNameNormalizer.canonicalKey(country)
-                    resolvedISO = !country.isEmpty && loggedNameKey == destinationCountryKey
-                        ? iso : DXCCDatabase.resolve(callsign: call, country: country).countryCode
-                    countryByCall[key] = resolvedISO
+                    let country = record.fields["COUNTRY"] ?? ""
+                    let key = "\(call)|\(country)"
+                    let resolvedISO: String
+                    if let cached = countryByCall[key] {
+                        resolvedISO = cached
+                    } else {
+                        let loggedNameKey = CountryNameNormalizer.canonicalKey(country)
+                        resolvedISO = !country.isEmpty && loggedNameKey == destinationCountryKey
+                            ? iso : DXCCDatabase.resolve(callsign: call, country: country).countryCode
+                        countryByCall[key] = resolvedISO
+                    }
+                    countryMatches = SKEDStateLogMatch.matches(
+                        destinationISO: iso, stateCode: stateCode, stateName: stateName,
+                        loggedISO: resolvedISO, loggedState: record.fields["STATE"] ?? "")
+                        || (iso == "bq1" && call.hasPrefix("PJ4"))
                 }
-                let countryMatches = SKEDStateLogMatch.matches(
-                    destinationISO: iso, stateCode: stateCode, stateName: stateName,
-                    loggedISO: resolvedISO, loggedState: record.fields["STATE"] ?? "")
-                    || (iso == "bq1" && call.hasPrefix("PJ4"))
                 let operatorMatches = callsigns.contains(call)
                 guard countryMatches || operatorMatches else { continue }
                 let band = (record.fields["BAND"].flatMap {
@@ -890,6 +993,7 @@ struct SKEDDirectoryView: View {
                     SKEDOperatorBandActivity.grouped(entries: operatorEntries))
         }.value
         guard !Task.isCancelled else { return }
+        guard iso == countryISO, rankingISO == directoryDestination else { return }
         countryActivity = result.0
         operatorActivityByCallsign = result.1
         isLoadingLogHistory = false
@@ -937,7 +1041,7 @@ struct SKEDDirectoryView: View {
         let entity = DXCCDatabase.resolve(callsign: item.callsign)
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text(flagForCountryIso(countryISO == "bq1" ? "bq" : countryISO))
+                Text(destinationFlag)
                     .font(.largeTitle)
                 VStack(alignment: .leading) {
                     Text(item.callsign).font(.title.bold())
@@ -1005,8 +1109,13 @@ struct SKEDDirectoryView: View {
         let stationCall = appState.activeStationProfile?.normalizedCallsign ?? ""
         let result = await Task.detached(priority: .userInitiated) {
             let rows = records.map(\.fields)
-            @Sendable func resolve(_ call: String, _ country: String) -> SKEDCountryOption {
-                let entity = DXCCDatabase.resolve(callsign: call, country: country)
+            @Sendable func resolve(_ fields: [String: String]) -> SKEDCountryOption {
+                if let code = LogDXCCEntity.resolve(fields).entity?.code,
+                   let selected = SKEDEntityCatalog.entities.first(where: { $0.code == code }) {
+                    return SKEDCountryOption(iso: selected.id, regionID: selected.region.lowercased(), serviceName: selected.name)
+                }
+                let call = fields["CALL"] ?? ""
+                let entity = DXCCDatabase.resolve(callsign: call, country: fields["COUNTRY"] ?? "")
                 let iso = call.hasPrefix("PJ4") ? "bq1" : entity.countryCode.lowercased()
                 return SKEDCountryOption(iso: iso, regionID: entity.continent.lowercased(),
                     serviceName: catalog?.countries.first(where: { $0.iso == iso })?.serviceName ?? entity.entityName)
@@ -1033,10 +1142,14 @@ struct SKEDDirectoryView: View {
         errorMessage = nil
         notice = nil
         directory = nil
+        guard let directoryDestination else {
+            isLoading = false
+            return
+        }
         do {
             let token = CredentialVault.value(for: .qrzRankAPIToken)
             let result = try await SKEDDirectoryService.shared.fetch(
-                countryISO: destinationKey, category: category, enrich: false,
+                countryISO: directoryDestination, category: category, enrich: false,
                 token: token, userAgent: "YAAM-macOS/\(appState.currentVersion)"
             )
             guard !Task.isCancelled else { return }

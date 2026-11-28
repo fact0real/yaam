@@ -42,7 +42,7 @@ actor DiscoveryRecorder {
             ["CALL": " ep1a ", "EMAIL": "old@example.org", "BAND": "40M", "QSO_DATE": "20250101"],
             ["CALL": "EP1A", "EMAIL": "new@example.org", "BAND": " ", "FREQ": "14.074", "QSO_DATE": "20261020"],
             ["CALL": "EP2A", "BAND": "10m"], ["CALL": "MYCALL", "EMAIL": "self@example.org"]
-        ], stationCallsign: "MYCALL", resolve: { _, _ in iran }, bandForFrequency: { $0 == "14.074" ? "20m" : nil })
+        ], stationCallsign: "MYCALL", resolve: { _ in iran }, bandForFrequency: { $0 == "14.074" ? "20m" : nil })
         precondition(logged.count == 2 && loggedCountries.count == 1)
         let latest = logged.first { $0.id == "EP1A" }!
         precondition(latest.operatorInfo.validEmail == "new@example.org" && latest.workedBands == ["40m", "20m"])

@@ -33,7 +33,12 @@ struct SKEDContactDiscoveryView: View {
     @State private var searchTask: Task<Void, Never>?
 
     private var countries: [SKEDCountryOption] {
-        (geography?.countries ?? []).filter { SKEDContactDiscovery.continent(for: $0) == continent }
+        if let region = SKEDEntityCatalog.regionName(for: continent.lowercased() == "sa" ? "sam" : continent.lowercased()) {
+            return SKEDEntityCatalog.entities(in: region).map {
+                SKEDCountryOption(iso: $0.id, regionID: "sam", serviceName: $0.name)
+            }
+        }
+        return (geography?.countries ?? []).filter { SKEDContactDiscovery.continent(for: $0) == continent }
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
     private var targets: [SKEDCountryOption] {
@@ -144,8 +149,12 @@ struct SKEDContactDiscoveryView: View {
 
     private var searchControls: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if usesLocalCatalog {
+            if usesLocalCatalog && continent != "SA" {
                 Label("Country list is limited to places in your log. Load the QRZ Rank country catalog to include countries you have never worked.", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if SKEDEntityCatalog.regionName(for: continent.lowercased() == "sa" ? "sam" : continent.lowercased()) != nil {
+                Label("All supplied DXCC entities are available. Entities without a dedicated ranked directory use contacts from your log only.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Label("1  Choose your destination", systemImage: "location.circle.fill").font(.headline)
@@ -204,7 +213,7 @@ struct SKEDContactDiscoveryView: View {
                 Spacer()
                 Text("Your log + QRZ Rank directory").font(.caption).foregroundStyle(.secondary)
             }
-            if geography == nil || countries.isEmpty {
+            if countries.isEmpty {
                 Label("No countries available here. Choose another continent or load the country catalog on the SKED page and reopen search.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -297,6 +306,7 @@ struct SKEDContactDiscoveryView: View {
 
     private func emptyCountryMessage(_ status: SKEDCountryLoadStatus?) -> String {
         switch status {
+        case .unavailable: return "This DXCC entity has no dedicated QRZ Rank directory. Only contacts recorded in your log can appear here."
         case .complete: return "No public email is ready for this country yet. It remains on your target list; the server prepares directory profiles in the background."
         case .suggested: return "Suggestions have been loaded for this country."
         case .failed, .partial: return "The directory could not be fully checked. This does not mean no operators are available."
@@ -355,14 +365,50 @@ struct SKEDContactDiscoveryView: View {
         let searchToken = token
         let agent = userAgent
         let logContacts = latestLogContacts
+        let isRegionalDXCC = SKEDEntityCatalog.regionName(for: continent.lowercased() == "sa" ? "sam" : continent.lowercased()) != nil
+        let providerCatalog = geography
         searchTask = Task { @MainActor in
             do {
-                let prepared = try await SKEDDirectoryService.shared.fetchPrepared(countries: destinations.map(\.iso),
-                    token: searchToken, userAgent: agent)
+                var prepared: [String: [String: SKEDDirectory]]
+                var routeByDestination: [String: String] = [:]
+                if isRegionalDXCC {
+                    routeByDestination = Dictionary(uniqueKeysWithValues: destinations.compactMap { destination -> (String, String)? in
+                        guard let entity = SKEDEntityCatalog.entity(for: destination.iso),
+                              let route = SKEDEntityCatalog.directoryISO(for: entity, in: providerCatalog) else { return nil }
+                        return (destination.iso, route)
+                    })
+                    var ranked: [String: [String: SKEDDirectory]] = [:]
+                    let routes = Array(Set(routeByDestination.values)).sorted()
+                    for offset in stride(from: 0, to: routes.count, by: 64) {
+                        let batch = Array(routes[offset..<min(offset + 64, routes.count)])
+                        ranked.merge(try await SKEDDirectoryService.shared.fetchPrepared(
+                            countries: batch, token: searchToken, userAgent: agent), uniquingKeysWith: { _, new in new })
+                    }
+                    prepared = [:]
+                    for destination in destinations {
+                        if let route = routeByDestination[destination.iso] {
+                            prepared[destination.iso] = ranked[route]
+                        } else {
+                            prepared[destination.iso] = Dictionary(uniqueKeysWithValues: ["qso", "countries", "band"].map {
+                                ($0, SKEDDirectory(countryISO: destination.iso, countryName: destination.serviceName,
+                                                   category: $0, operators: []))
+                            })
+                        }
+                    }
+                } else {
+                    prepared = try await SKEDDirectoryService.shared.fetchPrepared(countries: destinations.map(\.iso),
+                        token: searchToken, userAgent: agent)
+                }
                 try Task.checkCancellation()
-                let snapshot = try await Task.detached(priority: .userInitiated) {
-                    try SKEDDiscoveryLoader.prepared(countries: destinations, directories: prepared, localContacts: logContacts)
+                let preparedSnapshot = prepared
+                var snapshot = try await Task.detached(priority: .userInitiated) {
+                    try SKEDDiscoveryLoader.prepared(countries: destinations, directories: preparedSnapshot, localContacts: logContacts)
                 }.value
+                if isRegionalDXCC {
+                    for destination in destinations where routeByDestination[destination.iso] == nil {
+                        snapshot.countryStatuses[destination.iso] = .unavailable
+                    }
+                }
                 guard !Task.isCancelled, generation == searchGeneration else { return }
                 contacts = SKEDContactDiscovery.merge(latestLogContacts.filter { allowed.contains($0.countryISO) }
                     + snapshot.contacts.filter { $0.sources.contains("QRZ Rank") })
