@@ -182,7 +182,79 @@ struct StatisticsView: View {
         }
     }
 
+    @ViewBuilder
     private func statisticsContent(stats: StatisticsSnapshot) -> some View {
+        if selectedTab == 8 {
+            dxccPlannerStatisticsContent(stats: stats)
+        } else {
+            standardStatisticsContent(stats: stats)
+        }
+    }
+
+    private func dxccPlannerStatisticsContent(stats: StatisticsSnapshot) -> some View {
+        VStack(spacing: 10) {
+            WrappingControlsLayout(spacing: 10) {
+                Image(systemName: "globe.americas.fill")
+                    .font(.title2)
+                    .foregroundStyle(.blue)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("DXCC Coverage Planner")
+                        .font(.title2.bold())
+                    Text(appState.loadedFileName.isEmpty ? "No active log loaded" : appState.loadedFileName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    refreshSnapshot(force: true)
+                } label: {
+                    if isRefreshingSnapshot {
+                        Label {
+                            Text("Refreshing")
+                        } icon: {
+                            ProgressView().controlSize(.small)
+                        }
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(isRefreshingSnapshot)
+                .help("Recalculate coverage from the active log")
+
+                if isEmbeddedInTab {
+                    Button {
+                        openWindow(id: YAAMWindowID.statistics)
+                    } label: {
+                        Label("Pop Out", systemImage: "arrow.up.right.square")
+                    }
+                    .help("Open Statistics in a dedicated window")
+                }
+            }
+            .padding(.top, 2)
+
+            Divider()
+
+            ViewThatFits(in: .horizontal) {
+                statisticsTabPicker
+                    .pickerStyle(.segmented)
+                    .fixedSize(horizontal: true, vertical: false)
+                statisticsTabPicker
+                    .pickerStyle(.menu)
+            }
+
+            StatisticsDXCCPlannerView(
+                entities: stats.dxccPlannerEntities,
+                hasActiveLog: stats.totalQSOCount > 0,
+                alertStore: DXCCSpotAlertStore.shared
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(12)
+    }
+
+    private func standardStatisticsContent(stats: StatisticsSnapshot) -> some View {
         VStack(spacing: 14) {
             // Header Bar
             WrappingControlsLayout(spacing: 10) {
