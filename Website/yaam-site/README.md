@@ -83,3 +83,10 @@ The HamClock Remote Web Server enforces token authentication on all telemetry an
 Current download: `/releases/YAAM-1.37.63-macOS.zip`, 32,534,278 bytes, SHA-256 `19e2d0aa25e556d496f8e3ee22487452f597b152f21382a4f123eda834df450f`. Corresponding source: `/releases/YAAM-1.37.63-source.zip`; release notes: `/updates/release-1.37.63.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.63 .
 
 The station workspace now lists all 340 active DXCC entities from the bundled ADIF-coded CTY data. This build also improves background CPU behavior and reports SMTP credential-vault access failures. Non-notarized developer preview with signed publisher feed/archive.
+
+
+## 1.37.64 (214) — regional SKED entities
+
+Current download: `/releases/YAAM-1.37.64-macOS.zip`, 32,581,307 bytes, SHA-256 `2c58f6ad6a0cbeae43c93da85eb22c0037d44bdbc8cd582383f4ecb6efaa18dd`. Corresponding source: `/releases/YAAM-1.37.64-source.zip`; release notes: `/updates/release-1.37.64.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.64 .
+
+SKED now uses the six supplied regional entity lists (North America, South America, Europe, Asia, Africa and Oceania). Regional plans remain distinct, history is matched by ADIF DXCC code, and directory rankings are requested only for exact supported entity matches. Northern Cyprus remains a separate item without its own ADIF DXCC code. This is a non-notarized developer preview with a publisher-signed update feed and archive.

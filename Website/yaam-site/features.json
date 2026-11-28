@@ -247,7 +247,7 @@
       },
       {
         "title": "SKED operator directory",
-        "description": "Discover operators by region, country or US state, review available names/contact data, compare against your log, plan daily UTC hours and bands, and export directory results as CSV."
+        "description": "Browse the supplied entity lists for North America, South America, Europe, Asia, Africa and Oceania. Search operators, compare ADIF-matched history, plan bands and export directory results when available."
       },
       {
         "title": "SKED invitations & messaging",
