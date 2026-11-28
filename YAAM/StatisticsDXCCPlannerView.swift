@@ -5,6 +5,7 @@ struct StatisticsDXCCPlannerView: View {
         case worked = "Worked"
         case needed = "Needed"
         case all = "All"
+
         var id: String { rawValue }
     }
 
@@ -51,75 +52,95 @@ struct StatisticsDXCCPlannerView: View {
         case .needed: base = neededEntities
         case .all: base = scopedEntities
         }
+
         return base.filter { entity in
             search.isEmpty || CountryNameNormalizer.matchesSearch(country: entity.name, query: search)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                header
+            VStack(alignment: .leading, spacing: 10) {
                 filters
                 summary
+
                 if !hasActiveLog {
                     Label("No active log loaded. Entities will appear as ATNO until you load a logbook.", systemImage: "info.circle")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .padding(10)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                 }
+
                 if entities.isEmpty {
                     ContentUnavailableView(
                         "No DXCC data yet",
                         systemImage: "globe",
                         description: Text("Load a logbook to see which entities are worked or still needed.")
                     )
-                    .frame(maxWidth: .infinity, minHeight: 240)
+                    .frame(maxWidth: .infinity, minHeight: 220)
                 } else if visibleEntities.isEmpty {
                     ContentUnavailableView.search(text: searchText)
-                        .frame(maxWidth: .infinity, minHeight: 200)
+                        .frame(maxWidth: .infinity, minHeight: 180)
                 } else {
-                    LazyVStack(spacing: 8) {
-                        ForEach(visibleEntities) { entity in entityRow(entity) }
+                    LazyVStack(spacing: 0) {
+                        ForEach(visibleEntities) { entity in
+                            entityRow(entity)
+                            if entity.id != visibleEntities.last?.id {
+                                Divider().padding(.leading, 46)
+                            }
+                        }
                     }
+                    .padding(.horizontal, 10)
+                    .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.12)))
                 }
             }
-            .padding(14)
-            .frame(maxWidth: 1050, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 16)
+            .frame(maxWidth: 1400, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
-    }
-
-    private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "globe.americas.fill")
-                .font(.title2)
-                .foregroundStyle(.blue)
-                .frame(width: 42, height: 42)
-                .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 3) {
-                Text("DXCC Coverage Planner").font(.title3.bold())
-                Text("Find worked and needed entities by continent, island group, and band.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-        }
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.28))
     }
 
     private var filters: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) { regionPicker; bandPicker; statusPicker; searchField }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack { regionPicker; bandPicker }
-                HStack { statusPicker; searchField }
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    regionPicker
+                    bandPicker
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    regionPicker
+                    bandPicker
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    statusLabel
+                    statusPicker
+                    searchField
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        statusLabel
+                        statusPicker
+                    }
+                    searchField
+                }
             }
         }
         .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.14)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.12)))
     }
 
     private var regionPicker: some View {
@@ -129,7 +150,7 @@ struct StatisticsDXCCPlannerView: View {
             }
         }
         .pickerStyle(.menu)
-        .frame(minWidth: 145, alignment: .leading)
+        .frame(minWidth: 165, alignment: .leading)
     }
 
     private var bandPicker: some View {
@@ -139,42 +160,63 @@ struct StatisticsDXCCPlannerView: View {
             }
         }
         .pickerStyle(.menu)
-        .frame(minWidth: 105, alignment: .leading)
+        .frame(minWidth: 120, alignment: .leading)
+    }
+
+    private var statusLabel: some View {
+        Text("Show")
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.secondary)
+            .fixedSize()
     }
 
     private var statusPicker: some View {
-        Picker("Status", selection: $selectedStatus) {
-            ForEach(StatusScope.allCases) { Text($0.rawValue).tag($0) }
+        Picker("Entity status", selection: $selectedStatus) {
+            Text("Worked \(workedEntities.count)").tag(StatusScope.worked)
+            Text("Needed \(neededEntities.count)").tag(StatusScope.needed)
+            Text("All \(scopedEntities.count)").tag(StatusScope.all)
         }
+        .labelsHidden()
         .pickerStyle(.segmented)
-        .frame(width: 210)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("Entity status filter")
     }
 
     private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
             TextField("Find entity", text: $searchText)
                 .textFieldStyle(.plain)
-                .frame(minWidth: 90)
+                .frame(minWidth: 120)
             if !searchText.isEmpty {
-                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("Clear search")
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 9).padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
         .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
     }
 
     private var summary: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             Label("\(workedEntities.count) worked", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
+                .fixedSize()
             Label("\(neededEntities.count) needed", systemImage: "circle.dashed")
                 .foregroundStyle(.orange)
-            Spacer()
+                .fixedSize()
+            Spacer(minLength: 8)
             Text("\(visibleEntities.count) shown")
                 .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .fixedSize()
         }
         .font(.callout.weight(.medium))
         .padding(.horizontal, 2)
@@ -183,32 +225,47 @@ struct StatisticsDXCCPlannerView: View {
 
     private func entityRow(_ entity: DXCCPlannerEntity) -> some View {
         let band = selectedBand == "All Bands" ? nil : selectedBand
-        let count = entity.qsoCount(on: band)
-        let worked = count > 0
+        let qsoCount = entity.qsoCount(on: band)
+        let isWorked = qsoCount > 0
         let isWatched = alertStore.contains(code: entity.code)
+
         return HStack(spacing: 10) {
             Text(entity.flagEmoji.isEmpty ? "🌐" : entity.flagEmoji)
-                .font(.title3).frame(width: 30)
-            VStack(alignment: .leading, spacing: 3) {
+                .font(.title3)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
-                    Text(entity.name).font(.body.weight(.semibold))
-                    Text("#\(entity.code)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                    Text(entity.name)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    Text("#\(entity.code)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .fixedSize()
                 }
-                Text(detail(for: entity, worked: worked, bandCount: count))
-                    .font(.caption).foregroundStyle(worked ? Color.green : Color.orange)
+
+                Label(statusText(for: entity, isWorked: isWorked), systemImage: statusSymbol(for: entity, isWorked: isWorked))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isWorked ? Color.green : Color.orange)
+                    .lineLimit(1)
             }
+
             Spacer(minLength: 8)
-            if worked {
-                Text("\(count) QSO\(count == 1 ? "" : "s")")
+
+            if isWorked {
+                Text("\(qsoCount) QSO\(qsoCount == 1 ? "" : "s")")
                     .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 62, alignment: .trailing)
             }
+
             Button {
                 alertStore.setWatching(entity.code, isWatching: !isWatched)
             } label: {
                 Image(systemName: isWatched ? "bell.badge.fill" : "bell")
                     .foregroundStyle(isWatched ? Color.orange : Color.secondary)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -216,19 +273,27 @@ struct StatisticsDXCCPlannerView: View {
             .accessibilityLabel(isWatched ? "Remove spot alert for \(entity.name)" : "Add spot alert for \(entity.name)")
             .accessibilityAddTraits(isWatched ? .isSelected : [])
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(Color(NSColor.textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.secondary.opacity(0.12)))
+        .padding(.horizontal, 4)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
     }
 
-    private func detail(for entity: DXCCPlannerEntity, worked: Bool, bandCount: Int) -> String {
-        if worked {
-            let confirmed = selectedBand == "All Bands"
-                ? entity.confirmedBands.count
-                : (entity.confirmedBands.contains(selectedBand) ? 1 : 0)
-            return confirmed > 0 ? "Worked · \(confirmed) confirmed band\(confirmed == 1 ? "" : "s")" : "Worked"
+    private func statusText(for entity: DXCCPlannerEntity, isWorked: Bool) -> String {
+        guard isWorked else {
+            return entity.totalQSOCount == 0 ? "ATNO" : "Worked on other bands"
         }
-        return entity.totalQSOCount == 0 ? "ATNO" : "Worked on other bands"
+
+        let confirmedBandCount = selectedBand == "All Bands"
+            ? entity.confirmedBands.count
+            : (entity.confirmedBands.contains(selectedBand) ? 1 : 0)
+        return confirmedBandCount > 0
+            ? "Worked · \(confirmedBandCount) confirmed band\(confirmedBandCount == 1 ? "" : "s")"
+            : "Worked"
+    }
+
+    private func statusSymbol(for entity: DXCCPlannerEntity, isWorked: Bool) -> String {
+        if isWorked { return "checkmark.circle.fill" }
+        return entity.totalQSOCount == 0 ? "circle.dashed" : "arrow.triangle.2.circlepath"
     }
 
     private func regionTitle(_ option: String) -> String {
