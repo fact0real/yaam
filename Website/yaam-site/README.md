@@ -90,3 +90,17 @@ The station workspace now lists all 340 active DXCC entities from the bundled AD
 Current download: `/releases/YAAM-1.37.64-macOS.zip`, 32,581,307 bytes, SHA-256 `2c58f6ad6a0cbeae43c93da85eb22c0037d44bdbc8cd582383f4ecb6efaa18dd`. Corresponding source: `/releases/YAAM-1.37.64-source.zip`; release notes: `/updates/release-1.37.64.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.64 .
 
 SKED now uses the six supplied regional entity lists (North America, South America, Europe, Asia, Africa and Oceania). Regional plans remain distinct, history is matched by ADIF DXCC code, and directory rankings are requested only for exact supported entity matches. Northern Cyprus remains a separate item without its own ADIF DXCC code. This is a non-notarized developer preview with a publisher-signed update feed and archive.
+
+
+## 1.37.67 (217) — DXCC planner and stability
+
+Current download: `/releases/YAAM-1.37.67-macOS.zip`. Corresponding source: `/releases/YAAM-1.37.67-source.zip`; release notes: `/updates/release-1.37.67.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.67 .
+
+Archive: 32,667,574 bytes, SHA-256 `730ed9a576e7af4b9021b0a638a654d40ac06678a0e0da683d7f86a7e6b38fde`.
+
+This release adds the DXCC Coverage Planner, exact-entity spot alerts, and a responsive Statistics layout. It also reduces repeated SwiftUI view-graph work in planner rows and removes their redundant dynamic tooltips while preserving accessibility labels. This is an ad-hoc-signed, non-notarized developer preview; the supplied crash report lacked a symbolicated YAAM call-site, so the mitigation targets the strongest matching view path without claiming a proven sole cause.
+
+
+## 1.37.67 (217) — DXCC planner stability
+
+The DXCC planner now snapshots its filtered entities once per view update and uses stable entity identities for rows. Repeated dynamic per-entity tooltips were removed from spot-alert controls while accessible action labels remain. This developer preview includes a mitigation for a SwiftUI AttributeGraph crash shape; the supplied report did not contain a symbolicated YAAM call-site, so the diagnosis remains evidence-based but not conclusive.

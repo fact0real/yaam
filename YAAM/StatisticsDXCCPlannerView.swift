@@ -60,6 +60,8 @@ struct StatisticsDXCCPlannerView: View {
     }
 
     var body: some View {
+        let displayedEntities = visibleEntities
+
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 filters
@@ -82,14 +84,14 @@ struct StatisticsDXCCPlannerView: View {
                         description: Text("Load a logbook to see which entities are worked or still needed.")
                     )
                     .frame(maxWidth: .infinity, minHeight: 220)
-                } else if visibleEntities.isEmpty {
+                } else if displayedEntities.isEmpty {
                     ContentUnavailableView.search(text: searchText)
                         .frame(maxWidth: .infinity, minHeight: 180)
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(visibleEntities) { entity in
+                        ForEach(Array(displayedEntities.enumerated()), id: \.element.id) { index, entity in
                             entityRow(entity)
-                            if entity.id != visibleEntities.last?.id {
+                            if index < displayedEntities.count - 1 {
                                 Divider().padding(.leading, 46)
                             }
                         }
@@ -269,7 +271,6 @@ struct StatisticsDXCCPlannerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isWatched ? "Remove spot alert for \(entity.name)" : "Alert me when \(entity.name) is spotted")
             .accessibilityLabel(isWatched ? "Remove spot alert for \(entity.name)" : "Add spot alert for \(entity.name)")
             .accessibilityAddTraits(isWatched ? .isSelected : [])
         }

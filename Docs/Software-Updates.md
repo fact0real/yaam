@@ -73,3 +73,9 @@ HamClock Remote Web Server incorporates secure token authentication and connecti
 ## 1.37.63 (213) publication
 
 The station workspace uses the bundled ADIF-coded CTY file for its complete 340-entity active DXCC list, keeping subdivisions with a shared ADIF code together. Build 213 also includes background CPU improvements and clearer SMTP credential-vault access errors. The published binary is an ad-hoc-signed, non-notarized developer preview with the same Sparkle public key. The website and GitHub provide the identical signed-update ZIP and corresponding GPL source.
+
+## 1.37.67 (217) publication
+
+The published release combines the DXCC Coverage Planner and exact-entity spot alerts from local builds 215–216 with a planner stability mitigation. The supplied crash report showed `AttributeGraph::data::table::grow_region()` aborting while SwiftUI laid out a lazy `ForEach`; the application call-site was not symbolicated. The planner's repeated dynamic tooltip modifier matched that stack and was removed, displayed entities are snapshotted once per body evaluation, and row identity is explicit and stable. This is the strongest source-backed mitigation, not proof that every AttributeGraph growth crash has the same cause.
+
+Validation: 53 DXCC/logbook identity checks, 64 callsign entity checks, software-update policy checks, signed Release entitlement checks, Debug and optimized Release builds, strict deep code-signature verification, and official Sparkle appcast/archive signature checks. A one-byte archive mutation was rejected. The website and GitHub use the same signed archive and corresponding GPL source. This remains an ad-hoc-signed, non-notarized developer preview; no live radio or provider workflow was used.
