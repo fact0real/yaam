@@ -10,10 +10,6 @@ import SwiftUI
 // MARK: - Log Table Layout & Column Alignment Helpers
 fileprivate enum LogTableLayout {
     static let pageSize = 100
-    // Keep the LazyVStack's direct child list bounded for large logs. Each group
-    // is still part of the same scroll view, so this does not cap the log or
-    // change filtering; it only gives SwiftUI smaller subtrees to diff/layout.
-    static let lazyRowGroupSize = 128
 
     static let compactCenteredColumns: Set<String> = [
         "TIME", "TIME_ON", "CALL", "QSL", "AGING", "APP_VIEW_AGING",
@@ -1033,41 +1029,32 @@ struct LogTableView: View {
                                         let hasBatch = !appState.selectedRecordIDs.isEmpty
                                         let batchCount = appState.selectedRecordIDs.count
 
-                                        let rowGroupCount = (visibleRecords.count + LogTableLayout.lazyRowGroupSize - 1)
-                                            / LogTableLayout.lazyRowGroupSize
-                                        ForEach(0..<rowGroupCount, id: \.self) { groupIndex in
-                                            let lowerBound = groupIndex * LogTableLayout.lazyRowGroupSize
-                                            let upperBound = min(lowerBound + LogTableLayout.lazyRowGroupSize, visibleRecords.count)
-
-                                            VStack(spacing: 0) {
-                                                ForEach(visibleRecords[lowerBound..<upperBound]) { record in
-                                                    let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                                                    LogRowView(
-                                                        record: record,
-                                                        isSelected: appState.selectedRecordIDs.contains(record.id),
-                                                        isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
-                                                        isTodayConfirmed: todayConfirmedIDs.contains(record.id),
-                                                        ordinal: appState.filteredChronologicalOrdinal(for: record.id),
-                                                        sentEmail: appState.emailHistoryByCallsign[cleanCall],
-                                                        opportunity: opportunityIndex.opportunity(for: record.id),
-                                                        isEditingThisRow: editingCellID == record.id,
-                                                        editingHeader: editingCellID == record.id ? editingHeader : nil,
-                                                        editingText: $editingText,
-                                                        isTrackedRival: trackedRivalsSet.contains(cleanCall),
-                                                        hasBatchSelection: hasBatch,
-                                                        batchSelectionCount: batchCount,
-                                                        pinnedHeaders: currentPinned,
-                                                        unpinnedHeaders: currentUnpinned,
-                                                        columnWindow: columnWindow,
-                                                        columnWidths: columnWidths,
-                                                        utilityColumnWidth: utilityColumnWidth,
-                                                        onAction: { action in
-                                                            handleRowAction(action, record: record)
-                                                        }
-                                                    )
-                                                    .equatable()
+                                        ForEach(visibleRecords) { record in
+                                            let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                                            LogRowView(
+                                                record: record,
+                                                isSelected: appState.selectedRecordIDs.contains(record.id),
+                                                isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
+                                                isTodayConfirmed: todayConfirmedIDs.contains(record.id),
+                                                ordinal: appState.filteredChronologicalOrdinal(for: record.id),
+                                                sentEmail: appState.emailHistoryByCallsign[cleanCall],
+                                                opportunity: opportunityIndex.opportunity(for: record.id),
+                                                isEditingThisRow: editingCellID == record.id,
+                                                editingHeader: editingCellID == record.id ? editingHeader : nil,
+                                                editingText: $editingText,
+                                                isTrackedRival: trackedRivalsSet.contains(cleanCall),
+                                                hasBatchSelection: hasBatch,
+                                                batchSelectionCount: batchCount,
+                                                pinnedHeaders: currentPinned,
+                                                unpinnedHeaders: currentUnpinned,
+                                                columnWindow: columnWindow,
+                                                columnWidths: columnWidths,
+                                                utilityColumnWidth: utilityColumnWidth,
+                                                onAction: { action in
+                                                    handleRowAction(action, record: record)
                                                 }
-                                            }
+                                            )
+                                            .equatable()
                                         }
 
                                         if isLoadingDatabasePage && visibleRecords.isEmpty {
