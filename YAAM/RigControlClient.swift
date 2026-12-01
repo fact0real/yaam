@@ -7,6 +7,18 @@ import Combine
 import Foundation
 import Network
 
+private enum RigPTTVerificationError: LocalizedError {
+    case unavailable
+    case notConfirmed
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "rigctld is unavailable for PTT verification; FT8 audio was not started."
+        case .notConfirmed: return "rigctld did not confirm PTT on; FT8 audio was not started."
+        }
+    }
+}
+
 nonisolated enum RigConnectionState: Equatable, Sendable {
     case disconnected
     case connecting
@@ -70,6 +82,8 @@ final class RigControlClient: ObservableObject {
     private var pendingPassband: Int?
     private var pttWatchdog: DispatchWorkItem?
     private var pttGeneration = UUID()
+    private var pttVerification: (id: UUID, continuation: CheckedContinuation<Void, Error>)?
+    private var pttVerificationTimeout: Task<Void, Never>?
     private var noticeSource = TransmitNotices.Source(name: "rigctld") // this radio's own safety notices
 
     private let releaseNoticeSource = TransmitNotices.Source(name: "rigctld connection / release")
@@ -119,7 +133,10 @@ final class RigControlClient: ObservableObject {
         reader.onError = { [weak self] reason, safety in
             if safety {
                 self?.uncertainEndpoints.insert(endpoint)
-                let text = "\(sourceName): \(reason) at \(TXLimits.utc()). Receive is unconfirmed. Release PTT locally and check the original radio."
+                let releaseDetail = reason.localizedCaseInsensitiveContains("stop_morse")
+                    ? "CW may still be transmitting because rigctld did not confirm stop_morse (\(reason)). Check the physical radio and confirm receive before sending again."
+                    : "\(reason) Receive is unconfirmed. Release PTT locally and check the original radio."
+                let text = "\(sourceName): \(releaseDetail) at \(TXLimits.utc())."
                 TransmitNotices.shared.post(source, text: text)
             }
             guard let self, self.connectionID == id else { return }
@@ -127,6 +144,7 @@ final class RigControlClient: ObservableObject {
         }
         reader.onFailure = { [weak self] reason, risk in
             guard let self, self.connectionID == id else { return }
+            self.finishPTTVerification(.failure(RigPTTVerificationError.unavailable))
             if risk { self.uncertainEndpoints.insert(endpoint) }
             NotificationCenter.default.post(name: Notification.Name("YAAMRadioConnectionLost"), object: self)
             self.recoveryReplies.removeAll()
@@ -138,6 +156,14 @@ final class RigControlClient: ObservableObject {
         }
         reader.onReply = { [weak self] reply in
             guard let self, self.connectionID == id else { return }
+            if reply.command == "get_ptt", self.pttVerification != nil {
+                let ptt = reply.fields["PTT"].flatMap(Int.init)
+                if reply.result == 0, let ptt, (1...3).contains(ptt) {
+                    self.finishPTTVerification(.success(()))
+                } else {
+                    self.finishPTTVerification(.failure(RigPTTVerificationError.notConfirmed))
+                }
+            }
             if self.recoveryReplies.contains(reply.command) {
                 guard reply.result == 0 else { self.replies?.fail("Recovery release was refused; TX remains disabled."); return }
                 self.recoveryReplies.remove(reply.command)
@@ -178,6 +204,7 @@ final class RigControlClient: ObservableObject {
     }
 
     func disconnect() {
+        finishPTTVerification(.failure(RigPTTVerificationError.unavailable))
         frequencyReadbackHz = nil
         frequencyReadbackUptime = nil
         if state.isConnected { NotificationCenter.default.post(name: Notification.Name("YAAMRadioConnectionLost"), object: self) }
@@ -258,6 +285,42 @@ final class RigControlClient: ObservableObject {
         }
         pttWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: watchdog)
+    }
+
+    /// Starts PTT and waits for a fresh Hamlib get_ptt response before an audio producer may transmit.
+    /// Unsupported, refused, malformed, and late readbacks all fail closed.
+    func setPTTAndVerify(maximumDuration: TimeInterval = TXLimits.rigctldPTT) async throws {
+        guard !TransmitShutdown.isShuttingDown, state.isConnected, !isTransmitting else {
+            throw RigPTTVerificationError.unavailable
+        }
+        setPTT(true, maximumDuration: maximumDuration)
+        do {
+            try await withCheckedThrowingContinuation { continuation in
+                let id = UUID()
+                pttVerification = (id, continuation)
+                replies?.send("+t\n")
+                pttVerificationTimeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                    guard let self, self.pttVerification?.id == id else { return }
+                    self.finishPTTVerification(.failure(RigPTTVerificationError.notConfirmed))
+                }
+            }
+            try Task.checkCancellation()
+            guard !TransmitShutdown.isShuttingDown, isTransmitting else {
+                throw RigPTTVerificationError.unavailable
+            }
+        } catch {
+            setPTT(false)
+            throw error
+        }
+    }
+
+    private func finishPTTVerification(_ result: Result<Void, Error>) {
+        guard let verification = pttVerification else { return }
+        pttVerification = nil
+        pttVerificationTimeout?.cancel()
+        pttVerificationTimeout = nil
+        verification.continuation.resume(with: result)
     }
 
     // MARK: - Hamlib CAT CW Keying

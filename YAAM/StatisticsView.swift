@@ -36,6 +36,7 @@ struct StatisticsView: View {
     @State private var followUpScope: StatisticsFollowUpScope = .creditOpportunities
     @State private var emailLookupRecordID: UUID?
     @State private var selectedCountryBandDetails: StatisticsCountryBandDetailSelection?
+    @State private var confirmationReviewRecord: QSORecordModel?
     @ObservedObject private var competitorStore = CompetitorTrackingStore.shared
 
     private var currentSnapshot: StatisticsSnapshot {
@@ -159,6 +160,10 @@ struct StatisticsView: View {
                 showDXCCIssues = false
                 showRecordInLog(record)
             }
+        }
+        .sheet(item: $confirmationReviewRecord) { record in
+            TargetedConfirmationReviewSheet(record: record)
+                .environmentObject(appState)
         }
         .onAppear {
             appState.refreshOwnerQRZRankIfNeeded()
@@ -632,6 +637,9 @@ struct StatisticsView: View {
                                                     countryStat: countryStat,
                                                     emailLookupCallsignInProgress: activeEmailLookupCallsign,
                                                     onOpenContact: showUnconfirmedContactInLog,
+                                                    onCheckConfirmation: { contact in
+                                                        confirmationReviewRecord = appState.qsoRecords.first { $0.id == contact.id }
+                                                    },
                                                     onComposeEmail: { contact in
                                                         guard let record = appState.qsoRecords.first(where: { $0.id == contact.id }) else { return }
                                                         prepareEmail(for: record, qslDelivery: false)
@@ -1883,6 +1891,7 @@ struct UnconfirmedCountryButton: View {
     let countryStat: UnconfirmedCountryStatModel
     let emailLookupCallsignInProgress: String?
     let onOpenContact: (UnconfirmedQSOContactPreview) -> Void
+    let onCheckConfirmation: (UnconfirmedQSOContactPreview) -> Void
     let onComposeEmail: (UnconfirmedQSOContactPreview) -> Void
     let action: () -> Void
 
@@ -2077,6 +2086,12 @@ struct UnconfirmedCountryButton: View {
                     hoverDismissTask?.cancel()
                     isShowingHoverDetails = false
                     onOpenContact(contact)
+                },
+                onCheckConfirmation: { contact in
+                    hoverShowTask?.cancel()
+                    hoverDismissTask?.cancel()
+                    isShowingHoverDetails = false
+                    onCheckConfirmation(contact)
                 }
             )
         }
@@ -2128,6 +2143,7 @@ private struct UnconfirmedCountryHoverPreview: View {
     let onHover: (Bool) -> Void
     let onComposeEmail: (UnconfirmedQSOContactPreview) -> Void
     let onOpenContact: (UnconfirmedQSOContactPreview) -> Void
+    let onCheckConfirmation: (UnconfirmedQSOContactPreview) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -2182,6 +2198,15 @@ private struct UnconfirmedCountryHoverPreview: View {
                 .foregroundStyle(.primary)
                 .textSelection(.disabled)
                 .help("Open this QSO in the Log Table")
+                Button {
+                    onCheckConfirmation(contact)
+                } label: {
+                    Image(systemName: "checkmark.icloud")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .help("Check live QRZ and LoTW confirmation status for this QSO")
                 Spacer(minLength: 4)
                 if QRZIncomingBulkMail.isUsableEmail(contact.emailAddress) {
                     Button {
@@ -2288,6 +2313,129 @@ private struct UnconfirmedCountryHoverPreview: View {
         guard digits.count >= 4 else { return rawValue }
         let time = "\(digits.prefix(2)):\(digits.dropFirst(2).prefix(2))"
         return digits.count >= 6 ? "\(time):\(digits.dropFirst(4).prefix(2)) UTC" : "\(time) UTC"
+    }
+}
+
+private struct TargetedConfirmationReviewSheet: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    let record: QSORecordModel
+
+    @State private var result: TargetedQSOConfirmationCheck?
+    @State private var isChecking = false
+    @State private var sendingProvider: QSLProvider?
+    @State private var actionMessage: String?
+
+    private var call: String { record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var subtitle: String {
+        [record["QSO_DATE"], record["TIME_ON"].isEmpty ? "" : "\(record["TIME_ON"]) UTC",
+         QSOIdentity.resolvedBand(record.fields), QSOIdentity.effectiveMode(record.fields)]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Live confirmation check")
+                    .font(.title2.weight(.semibold))
+                Text("\(call.isEmpty ? "Selected QSO" : call) · \(subtitle)")
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            Group {
+                providerRow(.qrz, state: result?.qrz)
+                providerRow(.lotw, state: result?.lotw)
+            }
+            .padding(12)
+            .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+
+            if isChecking {
+                Label("Checking the live service records…", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let actionMessage {
+                Text(actionMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            HStack {
+                Button("Check again") { Task { await check() } }
+                    .disabled(isChecking || sendingProvider != nil)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 470, idealWidth: 520, minHeight: 285)
+        .task { await check() }
+    }
+
+    @ViewBuilder
+    private func providerRow(_ provider: QSLProvider, state: TargetedProviderCheckState?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: provider.icon)
+                .frame(width: 20)
+                .foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(provider.title).font(.headline)
+                if let state {
+                    Text(state.statusDescription)
+                        .font(.caption)
+                        .foregroundStyle(stateColor(state))
+                        .textSelection(.enabled)
+                } else {
+                    Text("Waiting to check")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 10)
+            if state == .absent {
+                Button {
+                    Task { await resend(provider) }
+                } label: {
+                    if sendingProvider == provider {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Send ADIF")
+                    }
+                }
+                .disabled(isChecking || sendingProvider != nil)
+                .help("Recheck the live service, then queue this QSO only if it is still absent")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func stateColor(_ state: TargetedProviderCheckState) -> Color {
+        switch state {
+        case .confirmed: return .green
+        case .uploadedPending: return .orange
+        case .absent: return .secondary
+        case .unavailable: return .red
+        }
+    }
+
+    @MainActor
+    private func check(preservingActionMessage: Bool = false) async {
+        isChecking = true
+        if !preservingActionMessage { actionMessage = nil }
+        defer { isChecking = false }
+        result = await appState.checkSelectedQSOConfirmation(id: record.id)
+    }
+
+    @MainActor
+    private func resend(_ provider: QSLProvider) async {
+        sendingProvider = provider
+        defer { sendingProvider = nil }
+        actionMessage = await appState.resendSelectedQSOIfAbsent(id: record.id, provider: provider)
+        await check(preservingActionMessage: true)
     }
 }
 

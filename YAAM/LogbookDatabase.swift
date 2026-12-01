@@ -317,6 +317,44 @@ nonisolated final class LogbookDatabase: @unchecked Sendable {
         }
     }
 
+    /// Loads a deterministic newest-first slice for the log table without decoding the entire workspace.
+    func loadWorkspacePage(profileID: UUID, limit: Int, offset: Int) throws -> [PersistedQSO] {
+        let safeLimit = min(max(limit, 1), 500)
+        let safeOffset = max(offset, 0)
+        return try queue.sync {
+            let statement = try prepare("""
+                SELECT id, sort_order, fields_json
+                FROM qsos
+                WHERE station_profile_id = ?
+                ORDER BY (qso_date || time_on) DESC, sort_order DESC
+                LIMIT ? OFFSET ?;
+                """)
+            defer { sqlite3_finalize(statement) }
+            bind(profileID.uuidString, to: 1, in: statement)
+            sqlite3_bind_int64(statement, 2, Int64(safeLimit))
+            sqlite3_bind_int64(statement, 3, Int64(safeOffset))
+
+            var records: [PersistedQSO] = []
+            records.reserveCapacity(safeLimit)
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw currentError() }
+                let order = Int(sqlite3_column_int(statement, 1))
+                guard let id = UUID(uuidString: text(statement, 0)),
+                      let jsonText = sqlite3_column_text(statement, 2) else {
+                    throw LogbookDatabaseError.corruptQSO(order)
+                }
+                let data = Data(bytes: jsonText, count: Int(sqlite3_column_bytes(statement, 2)))
+                guard let fields = try? JSONDecoder().decode([String: String].self, from: data) else {
+                    throw LogbookDatabaseError.corruptQSO(order)
+                }
+                records.append(PersistedQSO(id: id, index: order, fields: fields))
+            }
+            return records
+        }
+    }
+
     func loadAllWorkspaces() throws -> (headers: [String], records: [PersistedQSO]) {
         try queue.sync {
             var allHeaderSet = Set<String>()
@@ -1179,6 +1217,8 @@ nonisolated final class LogbookDatabase: @unchecked Sendable {
 
             CREATE INDEX IF NOT EXISTS idx_qsos_station_sort
                 ON qsos(station_profile_id, sort_order);
+            CREATE INDEX IF NOT EXISTS idx_qsos_station_date_time
+                ON qsos(station_profile_id, (qso_date || time_on) DESC, sort_order DESC);
             CREATE INDEX IF NOT EXISTS idx_qsos_station_unique_key
                 ON qsos(station_profile_id, unique_key);
             CREATE INDEX IF NOT EXISTS idx_qsos_call_date

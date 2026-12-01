@@ -362,6 +362,10 @@ public final class RigControlEngine: ObservableObject {
                 lastError = TXLimits.notConnectedMessage(radio: driverType.rawValue)
                 return
             }
+            if driverType == .fx4cr, !FX4CRDriver.shared.connectRTSReleaseConfirmed {
+                lastError = "FX-4CR PTT refused: RTS release was not confirmed after connect. Reconnect and verify physical receive before retrying."
+                return
+            }
             if driverType == .flrig, flrigPTTWatchdog != nil { return }
             if driverType == .rigctld, rigctldKeyed { return }
         }
@@ -452,7 +456,10 @@ public final class RigControlEngine: ObservableObject {
     }
 
     private func rigctldUncertain(_ reason: String, endpoint: String) {
-        let text = "Radio Control rigctld (\(endpoint)): \(reason) at \(TXLimits.utc()). Receive is unconfirmed. Other YAAM tools remain available. Release PTT locally and check the radio is on receive before sending again."
+        let releaseDetail = reason.localizedCaseInsensitiveContains("stop_morse")
+            ? "CW may still be transmitting because rigctld did not confirm stop_morse (\(reason)). Check the physical radio and confirm receive before sending again."
+            : "\(reason) Receive is unconfirmed. Other YAAM tools remain available. Release PTT locally and check the radio is on receive before sending again."
+        let text = "Radio Control rigctld (\(endpoint)): \(releaseDetail) at \(TXLimits.utc())."
         lastError = text
         TransmitNotices.shared.post(releaseNoticeSource, text: text)
     }
@@ -910,7 +917,10 @@ public final class RigControlEngine: ObservableObject {
             if safety {
                 self?.rigctldUncertainEndpoints.insert(endpoint)
                 // A retired connection still owns its release warning.
-                let text = "Radio Control rigctld (\(endpoint)): \(reason) at \(TXLimits.utc()). Receive is unconfirmed. Release PTT locally and check the original radio."
+                let releaseDetail = reason.localizedCaseInsensitiveContains("stop_morse")
+                    ? "CW may still be transmitting because rigctld did not confirm stop_morse (\(reason)). Check the physical radio and confirm receive before sending again."
+                    : "\(reason) Receive is unconfirmed. Release PTT locally and check the original radio."
+                let text = "Radio Control rigctld (\(endpoint)): \(releaseDetail) at \(TXLimits.utc())."
                 TransmitNotices.shared.post(self?.releaseNoticeSource ?? TransmitNotices.Source(name: endpoint), text: text)
             }
             if let self, self.tcpConnection === conn { self.lastError = reason }

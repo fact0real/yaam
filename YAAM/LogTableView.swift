@@ -9,6 +9,12 @@ import SwiftUI
 
 // MARK: - Log Table Layout & Column Alignment Helpers
 fileprivate enum LogTableLayout {
+    static let pageSize = 100
+    // Keep the LazyVStack's direct child list bounded for large logs. Each group
+    // is still part of the same scroll view, so this does not cap the log or
+    // change filtering; it only gives SwiftUI smaller subtrees to diff/layout.
+    static let lazyRowGroupSize = 128
+
     static let compactCenteredColumns: Set<String> = [
         "TIME", "TIME_ON", "CALL", "QSL", "AGING", "APP_VIEW_AGING",
         "QSL_VIA", "QSL_SENT_VIA", "ROUTE", "FREQ", "BAND", "BAND_RX",
@@ -141,6 +147,28 @@ struct LogTableView: View {
     @State private var searchDebounceTask: Task<Void, Never>? = nil
     @State private var showBackToTop: Bool = false
     @State private var tableScrollView: NSScrollView? = nil
+    @State private var databasePagedRecords: [QSORecordModel] = []
+    @State private var isLoadingDatabasePage = false
+    @State private var databasePageError: String?
+    @State private var databasePageRequestID: UUID?
+    @State private var inMemoryDisplayedLimit = LogTableLayout.pageSize
+
+    private var canUseDatabasePaging: Bool {
+        guard appState.isMasterMode,
+              let profileID = appState.activeStationProfileID,
+              appState.loadedWorkspaceProfileID == profileID,
+              appState.logbookDatabase != nil,
+              appState.sortHeader == "QSO_DATE",
+              !appState.sortAscending else { return false }
+        return appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !appState.filterCriteria.isActive
+    }
+
+    private var databasePageTaskKey: String {
+        guard canUseDatabasePaging,
+              let profileID = appState.loadedWorkspaceProfileID else { return "in-memory" }
+        return "database-\(profileID.uuidString)-\(appState.qsoRecordsRevision)"
+    }
 
     private var homeCoordinate: GeoCoordinate? {
         if let profile = appState.activeStationProfile {
@@ -182,7 +210,13 @@ struct LogTableView: View {
     }
 
     var body: some View {
-        let visibleRecords = appState.filteredRecords
+        let usesDatabasePaging = canUseDatabasePaging
+        let visibleRecords = usesDatabasePaging
+            ? databasePagedRecords
+            : Array(appState.filteredRecords.prefix(inMemoryDisplayedLimit))
+        let totalVisibleRecordCount = usesDatabasePaging
+            ? appState.qsoRecords.count
+            : appState.filteredRecords.count
         let currentPinned = cachedPinnedHeaders.isEmpty ? pinnedHeaders : cachedPinnedHeaders
         let currentUnpinned = cachedUnpinnedHeaders.isEmpty ? unpinnedHeaders : cachedUnpinnedHeaders
 
@@ -999,32 +1033,92 @@ struct LogTableView: View {
                                         let hasBatch = !appState.selectedRecordIDs.isEmpty
                                         let batchCount = appState.selectedRecordIDs.count
 
-                                        ForEach(visibleRecords) { record in
-                                            let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                                            LogRowView(
-                                                record: record,
-                                                isSelected: appState.selectedRecordIDs.contains(record.id),
-                                                isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
-                                                isTodayConfirmed: todayConfirmedIDs.contains(record.id),
-                                                ordinal: appState.filteredChronologicalOrdinal(for: record.id),
-                                                sentEmail: appState.emailHistoryByCallsign[cleanCall],
-                                                opportunity: opportunityIndex.opportunity(for: record.id),
-                                                isEditingThisRow: editingCellID == record.id,
-                                                editingHeader: editingCellID == record.id ? editingHeader : nil,
-                                                editingText: $editingText,
-                                                isTrackedRival: trackedRivalsSet.contains(cleanCall),
-                                                hasBatchSelection: hasBatch,
-                                                batchSelectionCount: batchCount,
-                                                pinnedHeaders: currentPinned,
-                                                unpinnedHeaders: currentUnpinned,
-                                                columnWindow: columnWindow,
-                                                columnWidths: columnWidths,
-                                                utilityColumnWidth: utilityColumnWidth,
-                                                onAction: { action in
-                                                    handleRowAction(action, record: record)
+                                        let rowGroupCount = (visibleRecords.count + LogTableLayout.lazyRowGroupSize - 1)
+                                            / LogTableLayout.lazyRowGroupSize
+                                        ForEach(0..<rowGroupCount, id: \.self) { groupIndex in
+                                            let lowerBound = groupIndex * LogTableLayout.lazyRowGroupSize
+                                            let upperBound = min(lowerBound + LogTableLayout.lazyRowGroupSize, visibleRecords.count)
+
+                                            VStack(spacing: 0) {
+                                                ForEach(visibleRecords[lowerBound..<upperBound]) { record in
+                                                    let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                                                    LogRowView(
+                                                        record: record,
+                                                        isSelected: appState.selectedRecordIDs.contains(record.id),
+                                                        isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
+                                                        isTodayConfirmed: todayConfirmedIDs.contains(record.id),
+                                                        ordinal: appState.filteredChronologicalOrdinal(for: record.id),
+                                                        sentEmail: appState.emailHistoryByCallsign[cleanCall],
+                                                        opportunity: opportunityIndex.opportunity(for: record.id),
+                                                        isEditingThisRow: editingCellID == record.id,
+                                                        editingHeader: editingCellID == record.id ? editingHeader : nil,
+                                                        editingText: $editingText,
+                                                        isTrackedRival: trackedRivalsSet.contains(cleanCall),
+                                                        hasBatchSelection: hasBatch,
+                                                        batchSelectionCount: batchCount,
+                                                        pinnedHeaders: currentPinned,
+                                                        unpinnedHeaders: currentUnpinned,
+                                                        columnWindow: columnWindow,
+                                                        columnWidths: columnWidths,
+                                                        utilityColumnWidth: utilityColumnWidth,
+                                                        onAction: { action in
+                                                            handleRowAction(action, record: record)
+                                                        }
+                                                    )
+                                                    .equatable()
                                                 }
-                                            )
-                                            .equatable()
+                                            }
+                                        }
+
+                                        if isLoadingDatabasePage && visibleRecords.isEmpty {
+                                            HStack(spacing: 8) {
+                                                ProgressView().controlSize(.small)
+                                                Text("Loading latest QSOs…")
+                                                    .font(.callout)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 24)
+                                        }
+
+                                        if let databasePageError, usesDatabasePaging {
+                                            VStack(spacing: 8) {
+                                                Text("Couldn’t load this page: \(databasePageError)")
+                                                    .font(.callout)
+                                                    .foregroundStyle(.secondary)
+                                                Button("Retry") {
+                                                    Task { await loadNextDatabasePage(reset: databasePagedRecords.isEmpty) }
+                                                }
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 18)
+                                        } else if visibleRecords.count < totalVisibleRecordCount {
+                                            VStack(spacing: 6) {
+                                                Text("Showing \(visibleRecords.count.formatted()) of \(totalVisibleRecordCount.formatted()) QSOs")
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                Button {
+                                                    if usesDatabasePaging {
+                                                        Task { await loadNextDatabasePage(reset: false) }
+                                                    } else {
+                                                        inMemoryDisplayedLimit += LogTableLayout.pageSize
+                                                    }
+                                                } label: {
+                                                    HStack(spacing: 7) {
+                                                        if isLoadingDatabasePage {
+                                                            ProgressView().controlSize(.small)
+                                                        } else {
+                                                            Image(systemName: "arrow.down.circle")
+                                                        }
+                                                        Text(usesDatabasePaging ? "Load next 100 QSOs" : "Show next 100 QSOs")
+                                                    }
+                                                    .frame(maxWidth: .infinity)
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .disabled(isLoadingDatabasePage)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 16)
                                         }
                                     } header: {
                                         headerRowView(pinnedHeaders: currentPinned, unpinnedHeaders: currentUnpinned)
@@ -1134,9 +1228,12 @@ struct LogTableView: View {
                 }
                 
                 if appState.filterCriteria.isActive || !appState.searchText.isEmpty {
-                    Text("Filtered: \(visibleRecords.count.formatted()) / Total: \(appState.qsoRecords.count.formatted()) QSOs")
+                    Text("Showing \(visibleRecords.count.formatted()) of \(totalVisibleRecordCount.formatted()) filtered / \(appState.qsoRecords.count.formatted()) QSOs")
                         .font(.caption.monospacedDigit().bold())
                         .foregroundColor(.orange)
+                } else if usesDatabasePaging {
+                    Text("Showing \(visibleRecords.count.formatted()) / \(appState.qsoRecords.count.formatted()) QSOs")
+                        .font(.caption.monospacedDigit().bold())
                 } else {
                     Text("\(appState.qsoRecords.count.formatted()) QSOs")
                         .font(.caption.monospacedDigit().bold())
@@ -1244,11 +1341,32 @@ struct LogTableView: View {
             localSearchText = appState.searchText
             restoreColumnVisibility()
             refreshHeaderCaches()
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
+            if canUseDatabasePaging, !databasePagedRecords.isEmpty {
+                Task { await loadNextDatabasePage(reset: true) }
+            }
+        }
+        .task(id: databasePageTaskKey) {
+            guard canUseDatabasePaging else { return }
+            await loadNextDatabasePage(reset: true)
         }
         .onChange(of: appState.searchText) { _, newQuery in
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
             if localSearchText != newQuery {
                 localSearchText = newQuery
             }
+        }
+        .onChange(of: appState.filterCriteria) { _, _ in
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
+        }
+        .onChange(of: appState.sortHeader) { _, _ in
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
+        }
+        .onChange(of: appState.sortAscending) { _, _ in
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
+        }
+        .onChange(of: appState.qsoRecordsRevision) { _, _ in
+            inMemoryDisplayedLimit = LogTableLayout.pageSize
         }
         .onChange(of: appState.loadedFileURL) { _, _ in
             refreshHeaderCaches()
@@ -1260,6 +1378,57 @@ struct LogTableView: View {
             restoreColumnVisibility()
             refreshHeaderCaches()
         }
+        }
+    }
+
+    @MainActor
+    private func loadNextDatabasePage(reset: Bool) async {
+        guard canUseDatabasePaging,
+              let profileID = appState.loadedWorkspaceProfileID,
+              let database = appState.logbookDatabase else { return }
+
+        let expectedRevision = appState.qsoRecordsRevision
+        let requestID = UUID()
+        let pageSize = LogTableLayout.pageSize
+        databasePageRequestID = requestID
+        if reset { databasePagedRecords = [] }
+        databasePageError = nil
+        isLoadingDatabasePage = true
+        let offset = reset ? 0 : databasePagedRecords.count
+
+        defer {
+            if databasePageRequestID == requestID {
+                isLoadingDatabasePage = false
+                databasePageRequestID = nil
+            }
+        }
+
+        do {
+            let persistedPage = try await Task.detached(priority: .userInitiated) {
+                try database.loadWorkspacePage(
+                    profileID: profileID,
+                    limit: pageSize,
+                    offset: offset
+                )
+            }.value
+
+            guard !Task.isCancelled,
+                  databasePageRequestID == requestID,
+                  appState.activeStationProfileID == profileID,
+                  appState.qsoRecordsRevision == expectedRevision,
+                  canUseDatabasePaging else { return }
+
+            let page = persistedPage.map {
+                QSORecordModel(id: $0.id, index: $0.index, fields: $0.fields)
+            }
+            if reset {
+                databasePagedRecords = page
+            } else {
+                databasePagedRecords.append(contentsOf: page)
+            }
+        } catch {
+            guard !Task.isCancelled, databasePageRequestID == requestID else { return }
+            databasePageError = error.localizedDescription
         }
     }
 

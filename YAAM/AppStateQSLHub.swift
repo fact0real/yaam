@@ -291,7 +291,8 @@ extension AppState {
         providers: Set<QSLProvider>? = nil,
         qsoIDs: Set<UUID>? = nil,
         countAlreadyThere: Bool = true,
-        approved: QSLSyncPreview? = nil
+        approved: QSLSyncPreview? = nil,
+        verifiedAbsentKeys: Set<String> = []
     ) async -> [QSLPassSummary] {
         guard !isProcessingQSLQueue, let database = logbookDatabase else { return [] }
         // R16: with a Guest Log open, the station's jobs are not for these QSOs: nothing is sent and nothing dropped.
@@ -325,7 +326,14 @@ extension AppState {
         for original in due {
             var job = original
             job.updatedAt = now
-            switch QSLSyncAll.review(job, currentFields: fieldsByID[job.qsoID]) {
+            let review: QSLJobReview
+            if verifiedAbsentKeys.contains(QSLSyncAll.jobKey(job.qsoID, job.provider)),
+               let fields = fieldsByID[job.qsoID] {
+                review = .send(adif: QSLUploadStatus.uploadADIF(fields, for: job.provider))
+            } else {
+                review = QSLSyncAll.review(job, currentFields: fieldsByID[job.qsoID])
+            }
+            switch review {
             case .qsoGone:
                 gone.append(job)
             case .alreadyThere:

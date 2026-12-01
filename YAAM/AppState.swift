@@ -740,6 +740,11 @@ struct FilterCriteria: Codable, Equatable, Hashable {
     }
     
     mutating func reset() {
+        // Reset is often triggered by the same queued click more than once
+        // while a large log is recalculating. Keep it idempotent: creating new
+        // Date() defaults on every call made an already-clear filter compare
+        // unequal and repeatedly invalidated the full-log result cache.
+        guard isActive else { return }
         self = FilterCriteria()
     }
 }
@@ -2031,24 +2036,28 @@ class AppState: NSObject, ObservableObject {
     // Search & Smart Sorting States
     @Published var searchText: String = "" {
         didSet {
+            guard oldValue != searchText else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }
     }
     @Published var logSearchMode: LogSearchMode = .quick {
         didSet {
+            guard oldValue != logSearchMode else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }
     }
     @Published var sortHeader: String? = "QSO_DATE" {
         didSet {
+            guard oldValue != sortHeader else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }
     }
     @Published var sortAscending: Bool = false {
         didSet {
+            guard oldValue != sortAscending else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }
@@ -2197,6 +2206,7 @@ class AppState: NSObject, ObservableObject {
     // Filter & Modal Sheet States
     @Published var filterCriteria = FilterCriteria() {
         didSet {
+            guard oldValue != filterCriteria else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }

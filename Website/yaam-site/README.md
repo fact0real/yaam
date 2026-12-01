@@ -104,3 +104,10 @@ This release adds the DXCC Coverage Planner, exact-entity spot alerts, and a res
 ## 1.37.67 (217) — DXCC planner stability
 
 The DXCC planner now snapshots its filtered entities once per view update and uses stable entity identities for rows. Repeated dynamic per-entity tooltips were removed from spot-alert controls while accessible action labels remain. This developer preview includes a mitigation for a SwiftUI AttributeGraph crash shape; the supplied report did not contain a symbolicated YAAM call-site, so the diagnosis remains evidence-based but not conclusive.
+
+
+## 1.37.72 (222) — targeted confirmations, large logs, and safer transmit
+
+Current download: `/releases/YAAM-1.37.72-macOS.zip`, 32,832,397 bytes, SHA-256 `5fa3979d5fa19e4563fa7abf373880f53a67db7a4c59d009ae2823f2ee51c2c3`. Corresponding source: `/releases/YAAM-1.37.72-source.zip`; release notes: `/updates/release-1.37.72.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.72 .
+
+Selected-QSO confirmation checks gate one-QSO resend offers on a fresh absent result. Large logbooks use newest-first SQLite paging. FT8 and FX-4CR transmit paths now fail closed when fresh PTT/RTS release cannot be confirmed; CW stop failures remain visible. Ad-hoc-signed, non-notarized developer preview; live radio hardware behavior was not verified for this release.

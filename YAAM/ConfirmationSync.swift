@@ -126,6 +126,27 @@ nonisolated struct ConfirmationFetchAttempt: Sendable {
     static let skipped = ConfirmationFetchAttempt(outcome: nil, errorMessage: nil)
 }
 
+nonisolated enum TargetedProviderCheckState: Sendable, Equatable {
+    case confirmed
+    case uploadedPending
+    case absent
+    case unavailable(String)
+
+    var statusDescription: String {
+        switch self {
+        case .confirmed: return "confirmed"
+        case .uploadedPending: return "uploaded, awaiting confirmation"
+        case .absent: return "not found"
+        case .unavailable(let reason): return "not checked (\(reason))"
+        }
+    }
+}
+
+nonisolated struct TargetedQSOConfirmationCheck: Sendable {
+    var lotw: TargetedProviderCheckState
+    var qrz: TargetedProviderCheckState
+}
+
 nonisolated enum ConfirmationDownloadError: LocalizedError, Sendable {
     case invalidEndpoint
     case invalidResponse(String)
@@ -278,6 +299,202 @@ nonisolated enum ConfirmationDownloadService {
             reportedCount: reportedCount,
             detail: "LoTW returned \(records.count) confirmed QSL record(s) for \(normalizedOwnCallsign.isEmpty ? "the account" : normalizedOwnCallsign)."
         )
+    }
+
+    /// Reads one QSO's LoTW upload and confirmation records. A successful empty response is distinct from a
+    /// transport/authentication/ADIF failure, so callers can only offer a retry after a complete read.
+    static func checkLoTW(
+        fields: [String: String],
+        username: String,
+        password: String,
+        ownCallsign: String,
+        userAgent: String
+    ) async throws -> TargetedProviderCheckState {
+        let confirmed = try await fetchTargetedLoTW(
+            fields: fields, username: username, password: password, ownCallsign: ownCallsign,
+            qsl: "yes", userAgent: userAgent
+        )
+        let confirmedMatches = confirmed.filter { isSameTargetQSO(fields, $0) }
+        if confirmedMatches.count > 1 {
+            throw ConfirmationDownloadError.service("LoTW returned multiple contacts matching this QSO; review the log before retrying.")
+        }
+        if !confirmedMatches.isEmpty { return .confirmed }
+        if confirmed.contains(where: { couldBeTargetQSO(fields, $0) }) {
+            throw ConfirmationDownloadError.service("LoTW returned a possible match with incomplete or conflicting identity data; no retry is available.")
+        }
+
+        let uploaded = try await fetchTargetedLoTW(
+            fields: fields, username: username, password: password, ownCallsign: ownCallsign,
+            qsl: "no", userAgent: userAgent
+        )
+        let uploadedMatches = uploaded.filter { isSameTargetQSO(fields, $0) }
+        if uploadedMatches.count > 1 {
+            throw ConfirmationDownloadError.service("LoTW returned multiple contacts matching this QSO; review the log before retrying.")
+        }
+        if uploadedMatches.isEmpty, uploaded.contains(where: { couldBeTargetQSO(fields, $0) }) {
+            throw ConfirmationDownloadError.service("LoTW returned a possible match with incomplete or conflicting identity data; no retry is available.")
+        }
+        return uploadedMatches.isEmpty ? .absent : .uploadedPending
+    }
+
+    private static func fetchTargetedLoTW(
+        fields: [String: String], username: String, password: String, ownCallsign: String,
+        qsl: String, userAgent: String
+    ) async throws -> [[String: String]] {
+        let date = QSOIdentity.normalizedDate(fields["QSO_DATE"] ?? "")
+        let call = QSOIdentity.clean(fields["CALL"] ?? "")
+        guard date.count == 8, !call.isEmpty,
+              !QSOIdentity.resolvedBand(fields).isEmpty,
+              QSOIdentity.secondsFromMidnight(fields) != nil else {
+            throw ConfirmationDownloadError.service("This QSO needs a valid callsign, date, time and band before it can be checked on LoTW.")
+        }
+        guard var components = URLComponents(string: "https://lotw.arrl.org/lotwuser/lotwreport.adi") else {
+            throw ConfirmationDownloadError.invalidEndpoint
+        }
+        let items = [
+            URLQueryItem(name: "login", value: username),
+            URLQueryItem(name: "password", value: password),
+            URLQueryItem(name: "qso_query", value: "1"),
+            URLQueryItem(name: "qso_qsl", value: qsl),
+            URLQueryItem(name: "qso_callsign", value: call),
+            URLQueryItem(name: "qso_owncall", value: ownCallsign),
+            URLQueryItem(name: "qso_startdate", value: serviceDate(date, dayOffset: -1, separator: "-")),
+            URLQueryItem(name: "qso_enddate", value: serviceDate(date, dayOffset: 1, separator: "-")),
+            URLQueryItem(name: "qso_withown", value: "yes")
+        ]
+        FormURLEncoding.setQuery(items, on: &components)
+        guard let url = components.url else { throw ConfirmationDownloadError.invalidEndpoint }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 90)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response)
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw ConfirmationDownloadError.invalidResponse("LoTW returned an unreadable response.")
+        }
+        let lower = text.lowercased()
+        if lower.contains("invalid password") || lower.contains("access denied") || lower.contains("password incorrect") {
+            throw ConfirmationDownloadError.service("LoTW rejected the saved username or password.")
+        }
+        guard lower.contains("<eoh") else {
+            throw ConfirmationDownloadError.invalidResponse("LoTW did not return a valid ADIF report; no upload retry is available.")
+        }
+        let (_, records) = parseADIF(content: text)
+        if let count = adifHeaderValue(named: "APP_LOTW_NUMREC", in: text).flatMap(Int.init), records.count < count {
+            throw ConfirmationDownloadError.invalidResponse("LoTW returned an incomplete result; no upload retry is available.")
+        }
+        return records
+    }
+
+    /// QRZ FETCH with STATUS:ALL lets YAAM tell an existing unconfirmed log entry from a missing one.
+    static func checkQRZ(fields: [String: String], apiKey: String, userAgent: String) async throws -> TargetedProviderCheckState {
+        let date = QSOIdentity.normalizedDate(fields["QSO_DATE"] ?? "")
+        let call = QSOIdentity.clean(fields["CALL"] ?? "")
+        guard date.count == 8, !call.isEmpty, !QSOIdentity.resolvedBand(fields).isEmpty,
+              QSOIdentity.secondsFromMidnight(fields) != nil else {
+            throw ConfirmationDownloadError.service("This QSO needs a valid callsign, date, time and band before it can be checked on QRZ.")
+        }
+        guard let endpoint = URL(string: "https://logbook.qrz.com/api") else { throw ConfirmationDownloadError.invalidEndpoint }
+        let startDay = serviceDate(date, dayOffset: -1, separator: "-")
+        let endDay = serviceDate(date, dayOffset: 1, separator: "-")
+        let options = ["TYPE:ADIF", "STATUS:ALL", "CALL:\(call)", "BETWEEN:\(startDay)+\(endDay)", "MAX:100"]
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 90)
+        request.httpMethod = "POST"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = formBody([
+            URLQueryItem(name: "KEY", value: apiKey),
+            URLQueryItem(name: "ACTION", value: "FETCH"),
+            URLQueryItem(name: "OPTION", value: options.joined(separator: ","))
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response)
+        guard let raw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned an unreadable response.")
+        }
+        let reply = parseQRZResponse(raw)
+        if reply.result != "OK" {
+            let noRecords = reply.count == 0 && (reply.reason.localizedCaseInsensitiveContains("no record") ||
+                reply.reason.localizedCaseInsensitiveContains("not found") || (reply.reason.isEmpty && reply.adif.isEmpty))
+            if noRecords { return .absent }
+            throw ConfirmationDownloadError.service(reply.reason.isEmpty ? "QRZ Logbook returned RESULT=\(reply.result)." : "QRZ Logbook: \(reply.reason)")
+        }
+        if reply.count >= 100 {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned a full 100-record result for this filter; narrow the QSO details before retrying.")
+        }
+        let (_, records) = parseADIF(content: reply.adif)
+        if records.isEmpty, reply.count > 0 {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned records that could not be decoded; no upload retry is available.")
+        }
+        if reply.count > records.count {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned an incomplete filtered result; no upload retry is available.")
+        }
+        let matches = records.filter { isSameTargetQSO(fields, $0) }
+        guard matches.count <= 1 else {
+            throw ConfirmationDownloadError.service("QRZ returned multiple contacts matching this QSO; review the log before retrying.")
+        }
+        if matches.isEmpty, records.contains(where: { couldBeTargetQSO(fields, $0) }) {
+            throw ConfirmationDownloadError.service("QRZ returned a possible match with incomplete or conflicting identity data; no retry is available.")
+        }
+        guard let match = matches.first else { return .absent }
+        let status = QSLUploadStatus.value(match, "APP_QRZLOG_STATUS")
+        let confirmed = QSLUploadStatus.value(match, "QRZLOG_QSL_RCVD") == "Y" || status == "C" || status == "CONFIRMED"
+        return confirmed ? .confirmed : .uploadedPending
+    }
+
+    private static func couldBeTargetQSO(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
+        guard QSOIdentity.clean(lhs["CALL"] ?? "") == QSOIdentity.clean(rhs["CALL"] ?? ""),
+              !QSOIdentity.clean(lhs["CALL"] ?? "").isEmpty else { return false }
+        let lhsBand = QSOIdentity.resolvedBand(lhs)
+        let rhsBand = QSOIdentity.resolvedBand(rhs)
+        if !lhsBand.isEmpty, !rhsBand.isEmpty, lhsBand != rhsBand { return false }
+        let lhsMode = QSOIdentity.effectiveMode(lhs)
+        let rhsMode = QSOIdentity.effectiveMode(rhs)
+        if !lhsMode.isEmpty, !rhsMode.isEmpty, !QSOIdentity.areModesCompatible(lhsMode, rhsMode) { return false }
+        if QSOIdentity.secondsFromMidnight(rhs) != nil {
+            return QSOIdentity.bestToleranceMatch(incoming: lhs, candidates: [rhs], toleranceSeconds: 30 * 60) != nil
+        }
+        guard let lhsDate = adifDay(lhs["QSO_DATE"] ?? ""), let rhsDate = adifDay(rhs["QSO_DATE"] ?? "") else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return abs(calendar.dateComponents([.day], from: lhsDate, to: rhsDate).day ?? 99) <= 1
+    }
+
+    private static func adifDay(_ value: String) -> Date? {
+        let digits = QSOIdentity.normalizedDate(value)
+        guard digits.count == 8 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd"
+        return formatter.date(from: digits)
+    }
+
+    private static func isSameTargetQSO(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
+        let call = QSOIdentity.clean(lhs["CALL"] ?? "")
+        guard !call.isEmpty, QSOIdentity.clean(rhs["CALL"] ?? "") == call,
+              QSOIdentity.normalizedDate(rhs["QSO_DATE"] ?? "").count == 8,
+              QSOIdentity.secondsFromMidnight(rhs) != nil,
+              QSOIdentity.resolvedBand(lhs) == QSOIdentity.resolvedBand(rhs),
+              QSOIdentity.areModesCompatible(QSOIdentity.effectiveMode(lhs), QSOIdentity.effectiveMode(rhs)) else { return false }
+        return QSOIdentity.bestToleranceMatch(incoming: lhs, candidates: [rhs], toleranceSeconds: 30 * 60) != nil
+    }
+
+    private static func serviceDate(_ value: String, dayOffset: Int, separator: String = "") -> String {
+        let digits = QSOIdentity.normalizedDate(value)
+        guard digits.count == 8 else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd"
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let parsed = formatter.date(from: digits),
+              let shifted = calendar.date(byAdding: .day, value: dayOffset, to: parsed) else { return "" }
+        let adif = formatter.string(from: shifted)
+        guard separator == "-" else { return adif }
+        return "\(adif.prefix(4))-\(adif.dropFirst(4).prefix(2))-\(adif.suffix(2))"
     }
 
     static func fetchQRZ(
@@ -742,6 +959,177 @@ nonisolated enum ConfirmationMergeEngine {
 }
 
 extension AppState {
+    func checkSelectedQSOConfirmation(id: UUID) async -> TargetedQSOConfirmationCheck {
+        guard isOwnStationLogOpen, let profileID = activeStationProfileID,
+              let record = qsoRecords.first(where: { $0.id == id }) else {
+            let unavailable = TargetedProviderCheckState.unavailable("Open the station's own log and select a saved QSO.")
+            return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
+        }
+        guard CredentialVault.isVaultSessionUnlocked else {
+            let unavailable = TargetedProviderCheckState.unavailable("Unlock the credential vault to check QRZ and LoTW.")
+            return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
+        }
+        guard !isSyncingAPI, !isUnifiedSyncRunning else {
+            let unavailable = TargetedProviderCheckState.unavailable("Another confirmation sync is running. Try again when it finishes.")
+            return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
+        }
+        isSyncingAPI = true
+        defer { isSyncingAPI = false }
+        let fields = record.fields
+        let identity = QSOIdentity.exactKey(fields: fields)
+        let revision = qsoRecordsRevision
+        let username = UserDefaults.standard.string(forKey: "lotwUsername")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let password = CredentialVault.value(for: .lotwPassword)
+        let apiKey = activeQRZAPIKey
+        let ownCall = currentStationCallsign
+        let agent = "YAAM-QSL-Hub"
+        async let lotw: TargetedProviderCheckState = {
+            guard !username.isEmpty, !password.isEmpty else {
+                return .unavailable("Configure the LoTW username and password in Settings.")
+            }
+            do {
+                return try await ConfirmationDownloadService.checkLoTW(
+                    fields: fields, username: username, password: password, ownCallsign: ownCall, userAgent: agent
+                )
+            } catch { return .unavailable(error.localizedDescription) }
+        }()
+        async let qrz: TargetedProviderCheckState = {
+            guard !apiKey.isEmpty else { return .unavailable("Add the QRZ Logbook API key to the active station profile.") }
+            do { return try await ConfirmationDownloadService.checkQRZ(fields: fields, apiKey: apiKey, userAgent: agent) }
+            catch { return .unavailable(error.localizedDescription) }
+        }()
+        let (lotwResult, qrzResult) = await (lotw, qrz)
+        guard activeStationProfileID == profileID, isOwnStationLogOpen,
+              let currentIndex = qsoRecords.firstIndex(where: { $0.id == id }),
+              QSOIdentity.exactKey(fields: qsoRecords[currentIndex].fields) == identity else {
+            let unavailable = TargetedProviderCheckState.unavailable("The active log or this QSO changed during the check. Run it again.")
+            return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
+        }
+        if qsoRecordsRevision != revision {
+            // A concurrent unrelated edit is harmless; only merge into the still-identical row by id.
+            appendLog("A QSO changed while targeted confirmation checks were running; the matching saved QSO was revalidated by ID.")
+        }
+
+        let confirmedLotw = (lotwResult == .confirmed) ? [fields] : []
+        let confirmedQRZ = (qrzResult == .confirmed) ? [fields] : []
+        let current = qsoRecords[currentIndex]
+        var updated = current
+        if !confirmedLotw.isEmpty || !confirmedQRZ.isEmpty {
+            let merged = ConfirmationMergeEngine.merge(localRecords: [current], lotwRecords: confirmedLotw, qrzRecords: confirmedQRZ)
+            updated = merged.records.first ?? current
+        }
+        // A live unconfirmed match still proves the QSO is present at the service. Persist the standard upload or
+        // download marker without changing confirmation fields or inventing an upload date.
+        if lotwResult == .uploadedPending { updated.fields["LOTW_QSL_SENT"] = "Y" }
+        if qrzResult == .uploadedPending { updated.fields["QRZCOM_QSO_DOWNLOAD_STATUS"] = "Y" }
+        if updated.fields != current.fields {
+            var records = qsoRecords
+            records[currentIndex] = updated
+            qsoRecords = records
+            let fieldsToShow = ["LOTW_QSL_RCVD", "LOTW_QSLRDATE", "LOTW_QSL_SENT", "QRZLOG_QSL_RCVD", "QSL_RCVD", "APP_QRZLOG_STATUS", "APP_QRZLOG_QSLDATE", "QRZCOM_QSO_DOWNLOAD_STATUS"]
+            for key in fieldsToShow where updated.fields[key] != nil && !tableHeaders.contains(key) { tableHeaders.append(key) }
+            if !confirmedLotw.isEmpty || !confirmedQRZ.isEmpty {
+                rememberConfirmedRecords([updated])
+                newlyConfirmedRecordIDs.insert(id)
+            }
+            autoSaveActiveWorkspace()
+        }
+        let displayFields = qsoRecords[currentIndex].fields
+        var visibleLotw = lotwResult
+        if lotwResult == .absent {
+            if ["Y", "V"].contains(QSLUploadStatus.value(displayFields, "LOTW_QSL_RCVD")) {
+                visibleLotw = .confirmed
+            } else if QSLUploadStatus.isSent(displayFields, to: .lotw) {
+                visibleLotw = .uploadedPending
+            }
+        }
+        var visibleQRZ = qrzResult
+        if qrzResult == .absent {
+            if QSLUploadStatus.value(displayFields, "QRZLOG_QSL_RCVD") == "Y" ||
+                ["C", "CONFIRMED"].contains(QSLUploadStatus.value(displayFields, "APP_QRZLOG_STATUS")) {
+                visibleQRZ = .confirmed
+            } else if QSLUploadStatus.isSent(displayFields, to: .qrz) {
+                visibleQRZ = .uploadedPending
+            }
+        }
+        appendLog("Live QSL check for \(QSOIdentity.clean(fields["CALL"] ?? "")): LoTW \(visibleLotw.statusDescription); QRZ \(visibleQRZ.statusDescription).")
+        return TargetedQSOConfirmationCheck(lotw: visibleLotw, qrz: visibleQRZ)
+    }
+
+    /// Rechecks immediately before sending, then places exactly this QSO in the durable QSL queue. The queue's
+    /// normal sent-mark guard is bypassed only for this verified-absent job and the normal privacy/TQSL transport
+    /// path still handles the ADIF.
+    @MainActor
+    func resendSelectedQSOIfAbsent(id: UUID, provider: QSLProvider) async -> String {
+        guard !isProcessingQSLQueue, !isUnifiedSyncRunning, !isSyncingAPI,
+              !ZeroClickCloudUploadDaemon.shared.isUploading,
+              !ZeroClickCloudUploadDaemon.shared.isFlushingQueue else {
+            return "Another sync or upload is running. Try again when it finishes."
+        }
+        isSyncingAPI = true
+        defer { isSyncingAPI = false }
+        guard CredentialVault.isVaultSessionUnlocked, isOwnStationLogOpen,
+              let profileID = activeStationProfileID,
+              let record = qsoRecords.first(where: { $0.id == id }),
+              UploadStationPolicy.matches(record.fields, stationCallsign: currentStationCallsign) else {
+            return "Open the station's own log and unlock the credential vault before sending."
+        }
+        guard !QSLUploadStatus.isSent(record.fields, to: provider) else {
+            return "YAAM already marks this QSO as present or uploaded at \(provider.title); no resend was sent. Check the account and QSO details if the live lookup disagrees."
+        }
+        let credentials = qslServiceCredentials(for: [provider])
+        let configured = qslConfiguredProvidersForSync()
+        guard configured.contains(provider) else { return "Configure \(provider.title) credentials and TQSL where required." }
+
+        let latest: TargetedProviderCheckState
+        do {
+            if provider == .qrz {
+                latest = try await ConfirmationDownloadService.checkQRZ(fields: record.fields, apiKey: credentials.qrzAPIKey, userAgent: "YAAM-QSL-Hub")
+            } else {
+                let ownCall = currentStationCallsign
+                latest = try await ConfirmationDownloadService.checkLoTW(
+                    fields: record.fields, username: credentials.lotwCallsign, password: credentials.lotwPassword,
+                    ownCallsign: ownCall, userAgent: "YAAM-QSL-Hub"
+                )
+            }
+        } catch { return "Could not safely verify absence: \(error.localizedDescription)" }
+        guard latest == .absent else {
+            if latest == .confirmed { return "Already confirmed at \(provider.title); no upload was sent." }
+            if latest == .uploadedPending { return "Already present at \(provider.title), awaiting confirmation; no upload was sent." }
+            if case .unavailable(let reason) = latest { return reason }
+            return "The QSO is present at \(provider.title); no upload was sent."
+        }
+        guard activeStationProfileID == profileID, isOwnStationLogOpen,
+              let current = qsoRecords.first(where: { $0.id == id }),
+              QSOIdentity.exactKey(fields: current.fields) == QSOIdentity.exactKey(fields: record.fields) else {
+            return "The active log or QSO changed during the check. Run the check again."
+        }
+        guard !isProcessingQSLQueue, !isUnifiedSyncRunning,
+              !ZeroClickCloudUploadDaemon.shared.isUploading,
+              !ZeroClickCloudUploadDaemon.shared.isFlushingQueue else {
+            return "Another upload started during the check. No resend was queued; check again when it finishes."
+        }
+        guard let database = logbookDatabase else { return "The station log database is unavailable." }
+        let key = QSLSyncAll.jobKey(id, provider)
+        if qslQueueJobs.contains(where: { $0.stationProfileID == profileID && $0.qsoID == id && $0.provider == provider && $0.state == .uploading }) {
+            return "This QSO is already uploading to \(provider.title)."
+        }
+        let now = Date()
+        var job = qslQueueJobs.first(where: { $0.stationProfileID == profileID && $0.qsoID == id && $0.provider == provider }) ??
+            QSLQueueJob(stationProfileID: profileID, qsoID: id, provider: provider, adif: "")
+        job.adif = QSLUploadStatus.uploadADIF(current.fields, for: provider)
+        job.state = .queued
+        job.nextAttemptAt = nil
+        job.message = "Verified absent; operator requested a one-QSO resend"
+        job.updatedAt = now
+        do {
+            try database.saveQSLJob(job)
+            qslQueueJobs = try database.loadQSLJobs(profileID: profileID)
+        } catch { return "Could not save the upload job: \(error.localizedDescription)" }
+        _ = await processQSLQueue(providers: [provider], qsoIDs: [id], countAlreadyThere: false, verifiedAbsentKeys: [key])
+        return qslQueueJobs.first(where: { $0.stationProfileID == profileID && $0.qsoID == id && $0.provider == provider })?.message ?? qslHubStatus
+    }
+
     func syncConfirmations(
         forceFullSync: Bool = false,
         sources: Set<SyncSource> = [.lotw, .qrz],

@@ -83,6 +83,8 @@ public final class FX4CRDriver: ObservableObject {
 
     // MARK: - Published Configuration & State
     @Published public var isConnected: Bool = false
+    /// USB transmit remains inhibited until a successful connection has explicitly lowered RTS.
+    private(set) var connectRTSReleaseConfirmed = false
     @Published public var isConnecting: Bool = false
     @Published public var connectionType: FX4CRConnectionType {
         didSet {
@@ -303,6 +305,8 @@ public final class FX4CRDriver: ObservableObject {
         frequencyReadbackHz = nil
         frequencyReadbackUptime = nil
         if let t = type { self.connectionType = t }
+        isConnected = false
+        connectRTSReleaseConfirmed = connectionType != .usb
         serialRetryTask?.cancel()
         serialRetryTask = nil
         if !recovering { serialRetryAttempt = 0 }
@@ -335,20 +339,21 @@ public final class FX4CRDriver: ObservableObject {
             self.isConnected = true
             lastSerialReply = ProcessInfo.processInfo.systemUptime
             startSerialHealthWatch()
-            if recovering {
-                // Clear producers and request receive on this same port before accepting another send.
-                stopMorse()
-                setPTT(false)
-            }
             self.isConnecting = false
             let portName = selectedPort.components(separatedBy: "/").last ?? selectedPort
             self.lastMessage = "Connected to FX-4CR (\(portName) via \(transportLabel) @ \(baudRate) 8N\(stopBits))"
 
             let rtsReleased = connectionType != .usb || serialPort.setRTS(active: false)
+            connectRTSReleaseConfirmed = rtsReleased
             if !rtsReleased {
-                let text = "FX-4CR: RTS could not be released on connect at \(TXLimits.utc()). CAT remains connected, but receive is unconfirmed. Check the radio is on receive locally before using PTT."
+                let text = "FX-4CR: RTS could not be released on connect at \(TXLimits.utc()). Transmit is blocked until a reconnect confirms RTS release. Check the radio is on receive locally."
                 lastMessage = text
                 TransmitNotices.shared.post(noticeSource, text: text)
+            }
+            if recovering {
+                // Lower USB RTS first, then clear queued CW/PTT on this same port before accepting another send.
+                stopMorse()
+                setPTT(false)
             }
 
             // Start polling radio telemetry (VFO frequency, S-meter, power, mode)
@@ -511,6 +516,10 @@ public final class FX4CRDriver: ObservableObject {
                 lastMessage = TXLimits.notConnectedMessage(radio: "FX-4CR")
                 return
             }
+            guard connectRTSReleaseConfirmed else {
+                refuseTransmitUntilRTSIsReleased()
+                return
+            }
             // Repeated key-down is idempotent: it cannot renew the first key-down's deadline.
             if pttWatchdog != nil { return }
         }
@@ -552,6 +561,10 @@ public final class FX4CRDriver: ObservableObject {
     /// Operates identically over both USB-C and Bluetooth!
     public func sendMorse(_ text: String, wpm: Int = 24) {
         guard isConnected else { return }
+        guard connectRTSReleaseConfirmed else {
+            refuseTransmitUntilRTSIsReleased()
+            return
+        }
         guard let clean = MorseTiming.safeText(text) else {
             lastMessage = "Nothing sent: unsupported CW text or message too long."
             return
@@ -608,6 +621,10 @@ public final class FX4CRDriver: ObservableObject {
     /// Pulse hardware DTR/RTS lines for Morse keying (if keying via USB-C serial pin)
     public func setKeyPin(active: Bool, pin: SerialControlPin) {
         guard isConnected, connectionType == .usb else { return }
+        if active, !connectRTSReleaseConfirmed {
+            refuseTransmitUntilRTSIsReleased()
+            return
+        }
         if pin == .dtr {
             serialPort.setDTR(active: active)
         } else if pin == .rts {
@@ -620,6 +637,13 @@ public final class FX4CRDriver: ObservableObject {
     @discardableResult
     public func sendRaw(_ command: String) -> Bool {
         guard isConnected else { return false }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestsCW = trimmed.range(of: #"^KY\s+\S+"#, options: .regularExpression) != nil
+            && !trimmed.hasPrefix("KY ;RX;")
+        if !connectRTSReleaseConfirmed && (trimmed.contains("TX;") || requestsCW) {
+            refuseTransmitUntilRTSIsReleased()
+            return false
+        }
         guard let data = command.data(using: .ascii) else { return false }
         if command.contains("TX;") || command.contains("RX;") || command.hasPrefix("KY") {
             recentTransmitCommand = (command, Date().addingTimeInterval(2))
@@ -633,6 +657,12 @@ public final class FX4CRDriver: ObservableObject {
             }
         }
         return sent
+    }
+
+    private func refuseTransmitUntilRTSIsReleased() {
+        let text = "FX-4CR: TX refused because RTS release was not confirmed after connect. Reconnect successfully and check physical receive before retrying."
+        lastMessage = text
+        TransmitNotices.shared.post(noticeSource, text: text)
     }
 
     private func handleIncomingSerialData(_ data: Data) {

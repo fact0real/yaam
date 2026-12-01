@@ -56,6 +56,7 @@ public struct CWKeyerView: View {
                 topControlBar
                 liveStatusHUD
                 flrigPTTWarningBanner
+                TransmitNoticesView()
                 bankSelectorBar
                 if !keyer.operationNotice.isEmpty {
                     RadioTuningNotice(message: keyer.operationNotice) { keyer.operationNotice = "" }

@@ -1401,13 +1401,13 @@ final class FT8EngineService: ObservableObject {
                     txPlayer = player
                     txOutput = output
                     try Self.requireTimelySlot(slot)
-                    rig.setPTT(true, maximumDuration: slotSecs)
                     defer {
                         output.stop()
                         rig.setPTT(false)
                         txOutput = nil
                         txPlayer = nil
                     }
+                    try await rig.setPTTAndVerify(maximumDuration: slotSecs)
                     try Self.requireTimelySlot(slot)
                     try output.start()
                     while !output.isFinished {
@@ -1467,6 +1467,7 @@ final class FT8EngineService: ObservableObject {
                 case .fx4cr:
                     let fx = FX4CRDriver.shared
                     guard fx.isConnected else { throw FT8RunError.rigUnavailable }
+                    guard fx.connectRTSReleaseConfirmed else { throw FT8RunError.fx4crRTSNotReleased }
                     let player = WaveformPlayer(samples: waveform, amplitude: gain)
                     let output = TxAudioOutput(player: player, sampleRate: 48_000, device: outputDevice)
                     txPlayer = player
@@ -2216,6 +2217,7 @@ final class FT8EngineService: ObservableObject {
 
 nonisolated private enum FT8RunError: LocalizedError, Sendable {
     case rigUnavailable
+    case fx4crRTSNotReleased
     case missedSlot
     case civSelfTestFailed
     case codecSelfTestFailed
@@ -2225,6 +2227,7 @@ nonisolated private enum FT8RunError: LocalizedError, Sendable {
         switch self {
         case .missedSlot: return "The transmit slot was missed; no late frame was started. Queue the next slot."
         case .rigUnavailable: return "rigctld became unavailable during transmit."
+        case .fx4crRTSNotReleased: return "FX-4CR RTS release was not confirmed; FT8 audio was not started. Reconnect and verify receive before retrying."
         case .civSelfTestFailed: return "CI-V frequency encoding self-test failed."
         case .codecSelfTestFailed: return "FT8 codec self-test failed."
         case .clockSelfTestFailed: return "UTC slot clock self-test failed."
