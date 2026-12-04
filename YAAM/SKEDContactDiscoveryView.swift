@@ -11,6 +11,9 @@ struct SKEDContactDiscoveryView: View {
     let token: String?
     let userAgent: String
     var stationCallsign: String = ""
+    var initialContinent: String? = nil
+    var initialCountryID: String? = nil
+    var initialBands: Set<String>? = nil
     let onPrepare: ([SKEDDiscoveryContact], Set<String>) -> Void
     @State private var continent = "EU"
     @State private var country = ""
@@ -126,7 +129,12 @@ struct SKEDContactDiscoveryView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             latestLogContacts = localContacts
-            if !countries.contains(where: { $0.iso == country }) { country = "" }
+            if let initialContinent { continent = initialContinent }
+            if let initialBands { bands = initialBands }
+            Task { @MainActor in
+                await Task.yield()
+                country = initialCountryID.flatMap { target in countries.contains(where: { $0.iso == target }) ? target : nil } ?? ""
+            }
         }
         .onChange(of: continent) { _, _ in country = ""; reset() }
         .onChange(of: country) { _, _ in reset() }

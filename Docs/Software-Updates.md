@@ -79,3 +79,11 @@ The station workspace uses the bundled ADIF-coded CTY file for its complete 340-
 The published release combines the DXCC Coverage Planner and exact-entity spot alerts from local builds 215–216 with a planner stability mitigation. The supplied crash report showed `AttributeGraph::data::table::grow_region()` aborting while SwiftUI laid out a lazy `ForEach`; the application call-site was not symbolicated. The planner's repeated dynamic tooltip modifier matched that stack and was removed, displayed entities are snapshotted once per body evaluation, and row identity is explicit and stable. This is the strongest source-backed mitigation, not proof that every AttributeGraph growth crash has the same cause.
 
 Validation: 53 DXCC/logbook identity checks, 64 callsign entity checks, software-update policy checks, signed Release entitlement checks, Debug and optimized Release builds, strict deep code-signature verification, and official Sparkle appcast/archive signature checks. A one-byte archive mutation was rejected. The website and GitHub use the same signed archive and corresponding GPL source. This remains an ad-hoc-signed, non-notarized developer preview; no live radio or provider workflow was used.
+
+## 1.37.74 (224) publication
+
+The LogBook now shows its newest 100 QSOs while the full station workspace loads in the background, with pages read over a separate read-only SQLite connection. Scheduled duplicate consolidation runs after workspace load and every six hours, creates a recovery point first, and merges missing contact fields. Statistics adds a continent-filtered country-band matrix with search and status filters; worked cells open matching QSOs, and needed cells open SKED discovery for that country and band. Confirmation opportunities include all standard core bands alongside configured extras.
+
+Validation: macOS Debug and optimized Release builds. The published app is an ad-hoc-signed, non-notarized developer preview for macOS 15.6+ on Apple Silicon. Hardware transmit behavior was not tested. The website and GitHub use the same Sparkle-signed update ZIP and corresponding GPL source.
+
+The immutable binary is 32,861,381 bytes with SHA-256 `4be5202c1b5a3ea92a883de596a0942c858cde9a66973044e7141ffb49055de2`. The Sparkle appcast and archive signatures verify with the existing publisher key; a one-byte-mutated archive is rejected.

@@ -17,6 +17,110 @@ enum CountryBandCoverageScope: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum CountryBandContinent: String, CaseIterable, Identifiable {
+    case all = "All"
+    case africa = "AF"
+    case asia = "AS"
+    case europe = "EU"
+    case northAmerica = "NA"
+    case oceania = "OC"
+    case southAmerica = "SA"
+    case antarctica = "AN"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "All Continents"
+        case .africa: return "Africa"
+        case .asia: return "Asia"
+        case .europe: return "Europe"
+        case .northAmerica: return "North America"
+        case .oceania: return "Oceania"
+        case .southAmerica: return "South America"
+        case .antarctica: return "Antarctica"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .all: return "globe"
+        case .africa: return "globe.europe.africa.fill"
+        case .asia: return "globe.asia.australia.fill"
+        case .europe: return "globe.europe.africa.fill"
+        case .northAmerica, .southAmerica: return "globe.americas.fill"
+        case .oceania: return "globe.asia.australia.fill"
+        case .antarctica: return "snowflake"
+        }
+    }
+}
+
+nonisolated private enum StatisticsCountryGeographyIndex {
+    static let continentByCanonicalName: [String: String] = DXCCDatabase.allEntities.reduce(into: [:]) { result, entity in
+        let key = CountryNameNormalizer.canonicalKey(entity.entityName)
+        if result[key] == nil { result[key] = entity.continent }
+    }
+}
+
+nonisolated private struct CountryBandMatrixRowSummary: Sendable {
+    let confirmed: Int
+    let pending: Int
+    let needed: Int
+
+    var hasActivity: Bool { confirmed + pending > 0 }
+}
+
+nonisolated private struct CountryBandMatrixSummary: Sendable {
+    var rowsByCountry: [String: CountryBandMatrixRowSummary] = [:]
+    var confirmedByBand: [String: Int] = [:]
+    var pendingByBand: [String: Int] = [:]
+    var confirmedSlots = 0
+    var pendingSlots = 0
+    var workedCountries = 0
+    var confirmedCountries = 0
+
+    init(coverage: [CountryBandCoverage]) {
+        for country in coverage {
+            let itemsByBand = Dictionary(uniqueKeysWithValues: country.bands.map { ($0.band, $0) })
+            var confirmed = 0
+            var pending = 0
+
+            for band in AmateurBandSettings.coreBands {
+                guard let item = itemsByBand[band] else { continue }
+                switch item.state {
+                case .confirmed:
+                    confirmed += 1
+                    confirmedByBand[band, default: 0] += 1
+                case .worked:
+                    pending += 1
+                    pendingByBand[band, default: 0] += 1
+                case .needed:
+                    break
+                }
+            }
+
+            rowsByCountry[country.country] = CountryBandMatrixRowSummary(
+                confirmed: confirmed,
+                pending: pending,
+                needed: AmateurBandSettings.coreBands.count - confirmed - pending
+            )
+            confirmedSlots += confirmed
+            pendingSlots += pending
+            if confirmed + pending > 0 { workedCountries += 1 }
+            if confirmed > 0 { confirmedCountries += 1 }
+        }
+    }
+
+    static func summariesByContinent(for coverage: [CountryBandCoverage]) -> [String: CountryBandMatrixSummary] {
+        var groups: [String: [CountryBandCoverage]] = ["All": coverage]
+        for country in coverage {
+            let key = StatisticsCountryGeographyIndex.continentByCanonicalName[
+                CountryNameNormalizer.canonicalKey(country.country)
+            ] ?? "??"
+            groups[key, default: []].append(country)
+        }
+        return groups.mapValues(CountryBandMatrixSummary.init(coverage:))
+    }
+}
+
 // MARK: - Interactive Log Statistics Window
 struct StatisticsView: View {
     var isEmbeddedInTab: Bool = false
@@ -27,8 +131,8 @@ struct StatisticsView: View {
     @State private var selectedTab = 7
     @State private var selectedUnconfirmedBand = "All Bands"
     @State private var countryBandSearchText = ""
-    @State private var countryBandCoverageScope: CountryBandCoverageScope = .worked
-    @State private var selectedCoverageCountry: String?
+    @State private var countryBandCoverageScope: CountryBandCoverageScope = .all
+    @State private var countryBandContinent: CountryBandContinent = .all
     @State private var snapshot = StatisticsSnapshot.empty
     @State private var snapshotGeneration = 0
     @State private var isRefreshingSnapshot = false
@@ -79,32 +183,8 @@ struct StatisticsView: View {
         currentSnapshot.progressSummary
     }
 
-    private var visibleCountryBandCoverage: [CountryBandCoverage] {
-        let query = countryBandSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            return currentSnapshot.countryBandCoverage.filter {
-                CountryNameNormalizer.matchesSearch(country: $0.country, query: query)
-            }
-        }
-
-        switch countryBandCoverageScope {
-        case .worked:
-            return currentSnapshot.countryBandCoverage.filter { $0.isWorked }
-        case .confirmed:
-            return currentSnapshot.countryBandCoverage.filter { $0.isConfirmed }
-        case .all:
-            return currentSnapshot.countryBandCoverage
-        case .needed:
-            return currentSnapshot.countryBandCoverage.filter { !$0.isWorked }
-        }
-    }
-
-    private var selectedCountryBandCoverage: CountryBandCoverage? {
-        if let selected = selectedCoverageCountry,
-           visibleCountryBandCoverage.contains(where: { $0.country == selected }) {
-            return currentSnapshot.countryBandCoverage.first { $0.country == selected }
-        }
-        return visibleCountryBandCoverage.first
+    private func continentCode(for country: String) -> String {
+        StatisticsCountryGeographyIndex.continentByCanonicalName[CountryNameNormalizer.canonicalKey(country)] ?? "??"
     }
 
     private var visibleFollowUpCandidates: [StatisticsFollowUpCandidate] {
@@ -169,9 +249,6 @@ struct StatisticsView: View {
             appState.refreshOwnerQRZRankIfNeeded()
             if let cached = appState.cachedStatisticsSnapshot, cached.totalQSOCount > 0 {
                 self.snapshot = cached
-                if selectedCoverageCountry == nil {
-                    selectedCoverageCountry = cached.countryBandCoverage.first?.country
-                }
             }
             refreshSnapshot(force: false)
         }
@@ -325,29 +402,42 @@ struct StatisticsView: View {
             Divider()
             
             // Analytics Summary Badges Cards
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 135, maximum: 220), spacing: 10)],
-                spacing: 10
-            ) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
                 StatBadgeCard(title: "Total QSOs", value: "\(stats.totalQSOCount)", icon: "antenna.radiowaves.left.and.right", color: .blue)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Confirmed (all sources)", value: "\(stats.confirmedCount)", icon: "checkmark.seal.fill", color: .green)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Unconfirmed", value: "\(stats.unconfirmedCount)", icon: "clock.fill", color: .orange)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Confirmation Rate", value: String(format: "%.1f%%", stats.confirmationPercentage), icon: "percent", color: .teal)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Worked DXCC", value: "\(stats.dxccCountryCount)", icon: "globe.americas.fill", color: .purple)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Confirmed DXCC (all)", value: "\(stats.confirmedDxccCountryCount)", icon: "checkmark.circle.fill", color: .mint)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "QRZ-confirmed DXCC", value: "\(stats.dxccSummary.qrzConfirmedCodes.count)", icon: "globe.badge.chevron.backward", color: .blue)
+                    .frame(width: 128, height: 60)
                     .help("Entities confirmed by QRZ in this local log. QRZ's website uses its own records; use Reconcile to compare confirmation history.")
                 StatBadgeCard(title: "Worked 4-char Grids", value: "\(stats.workedGridCount)", icon: "square.grid.3x3.fill", color: .cyan)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Confirmed Grids", value: "\(stats.confirmedGridCount)", icon: "checkmark.square.fill", color: .green)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(
                     title: "Grid Confirmation",
                     value: String(format: "%.1f%%", stats.gridConfirmationPercentage),
                     icon: "percent",
                     color: .orange
                 )
+                .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Unique Callsigns", value: "\(stats.uniqueCallsignCount)", icon: "person.2.fill", color: .indigo)
+                    .frame(width: 128, height: 60)
                 StatBadgeCard(title: "Active Modes", value: "\(stats.uniqueModeCount)", icon: "waveform", color: .pink)
+                    .frame(width: 128, height: 60)
+                }
             }
+            .scrollIndicators(.hidden)
+            .help("Scroll horizontally to view all statistics")
             
             VStack(alignment: .leading, spacing: 5) {
                 Text("Counts use the active local log. All-source confirmations include LoTW, QRZ, eQSL and paper; QRZ-confirmed DXCC uses only QRZ evidence.")
@@ -878,12 +968,6 @@ struct StatisticsView: View {
            appState.cachedStatisticsRevision == appState.qsoRecordsRevision,
            cached.totalQSOCount > 0 {
             self.snapshot = cached
-            let selectedStillExists = selectedCoverageCountry.map { selected in
-                cached.countryBandCoverage.contains { $0.country == selected }
-            } ?? false
-            if !selectedStillExists {
-                selectedCoverageCountry = cached.countryBandCoverage.first?.country
-            }
             return
         }
 
@@ -901,12 +985,6 @@ struct StatisticsView: View {
 
     private func applySnapshot(_ refreshed: StatisticsSnapshot) {
         snapshot = refreshed
-        let selectedStillExists = selectedCoverageCountry.map { selected in
-            refreshed.countryBandCoverage.contains { $0.country == selected }
-        } ?? false
-        if !selectedStillExists {
-            selectedCoverageCountry = refreshed.countryBandCoverage.first?.country
-        }
     }
 
     private func showRecordInLog(_ record: QSORecordModel) {
@@ -989,224 +1067,283 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
     }
 
     private var countryBandCoverageView: some View {
-        VStack(spacing: 0) {
-            // Top Toolbar: Search Field & Scope Filters
-            HStack(spacing: 14) {
+        let continentCoverage = countryBandContinent == .all
+            ? currentSnapshot.countryBandCoverage
+            : currentSnapshot.countryBandCoverage.filter { continentCode(for: $0.country) == countryBandContinent.rawValue }
+        let matrixSummary = currentSnapshot.countryBandMatrixSummaries[countryBandContinent.rawValue]
+            ?? CountryBandMatrixSummary(coverage: continentCoverage)
+        let visibleCoverage = visibleCountryBandCoverage(in: continentCoverage, summary: matrixSummary)
+        let strongestBand = AmateurBandSettings.coreBands.max {
+            matrixSummary.confirmedByBand[$0, default: 0] < matrixSummary.confirmedByBand[$1, default: 0]
+        }
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("Continent", selection: $countryBandContinent) {
+                    ForEach(CountryBandContinent.allCases) { continent in
+                        Text(continent.title).tag(continent)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 150)
+
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("Find country...", text: $countryBandSearchText)
-                        .textFieldStyle(.plain)
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Find country…", text: $countryBandSearchText).textFieldStyle(.plain)
                     if !countryBandSearchText.isEmpty {
-                        Button {
-                            countryBandSearchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                        Button { countryBandSearchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 8)
-                .frame(width: 250, height: 28)
-                .background(Color(NSColor.controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .frame(width: 180, height: 28)
+                .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
 
-                let workedCount = currentSnapshot.countryBandCoverage.filter { $0.isWorked }.count
-                let confirmedCount = currentSnapshot.countryBandCoverage.filter { $0.isConfirmed }.count
-                let allCount = currentSnapshot.countryBandCoverage.count
-                let neededCount = currentSnapshot.countryBandCoverage.filter { !$0.isWorked }.count
+                Spacer(minLength: 6)
 
-                Picker("", selection: $countryBandCoverageScope) {
-                    Text("Worked (\(workedCount))").tag(CountryBandCoverageScope.worked)
-                    Text("Confirmed (\(confirmedCount))").tag(CountryBandCoverageScope.confirmed)
-                    Text("All (\(allCount))").tag(CountryBandCoverageScope.all)
-                    Text("Needed (\(neededCount))").tag(CountryBandCoverageScope.needed)
+                ViewThatFits(in: .horizontal) {
+                    Picker("Coverage", selection: $countryBandCoverageScope) {
+                        Text("Worked (\(matrixSummary.workedCountries))").tag(CountryBandCoverageScope.worked)
+                        Text("Confirmed (\(matrixSummary.confirmedCountries))").tag(CountryBandCoverageScope.confirmed)
+                        Text("All (\(continentCoverage.count))").tag(CountryBandCoverageScope.all)
+                        Text("Needed (\(continentCoverage.count - matrixSummary.workedCountries))").tag(CountryBandCoverageScope.needed)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 460)
+
+                    Picker("Coverage", selection: $countryBandCoverageScope) {
+                        ForEach(CountryBandCoverageScope.allCases) { scope in
+                            Text(scope.rawValue).tag(scope)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(width: 120)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 450)
-
-                Spacer()
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
+            .padding(.vertical, 6)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
+
+            HStack(spacing: 8) {
+                CountryBandSummaryChip(title: "Countries worked", value: matrixSummary.workedCountries, icon: "globe", color: .blue)
+                CountryBandSummaryChip(title: "Confirmed slots", value: matrixSummary.confirmedSlots, icon: "checkmark.circle.fill", color: .green)
+                CountryBandSummaryChip(title: "Pending slots", value: matrixSummary.pendingSlots, icon: "clock.fill", color: .orange)
+                if let strongestBand {
+                    CountryBandSummaryChip(
+                        title: "\(strongestBand.uppercased()) confirmed",
+                        value: matrixSummary.confirmedByBand[strongestBand, default: 0],
+                        icon: "chart.bar.fill",
+                        color: .purple
+                    )
+                        .help("\(strongestBand.uppercased()): confirmed country-band slots")
+                }
+                let totalSlots = continentCoverage.count * AmateurBandSettings.coreBands.count
+                let workedSlots = matrixSummary.confirmedSlots + matrixSummary.pendingSlots
+                let workedPercent = totalSlots == 0 ? 0 : Double(workedSlots) / Double(totalSlots) * 100
+                HStack(spacing: 5) {
+                    Image(systemName: "chart.bar.fill").foregroundStyle(.indigo)
+                    Text("\(workedSlots.formatted()) / \(totalSlots.formatted())")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                    Text("· \(workedPercent, specifier: "%.1f")% worked")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8).frame(height: 28)
+                .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                .help("Worked country-band slots out of \(continentCoverage.count) entities × 11 core bands")
+                Spacer(minLength: 0)
+                Text("11 core bands · select a worked cell for QSO detail")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
 
             Divider()
 
-            HStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(visibleCountryBandCoverage) { coverage in
-                            let hasPending = coverage.workedUnconfirmedBandCount > 0
-                            let isSelected = selectedCountryBandCoverage?.country == coverage.country
-
-                            Button {
-                                selectedCoverageCountry = coverage.country
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if hasPending {
-                                        RoundedRectangle(cornerRadius: 1.5)
-                                            .fill(Color.orange)
-                                            .frame(width: 3, height: 26)
-                                    }
-
-                                    Text(countryToFlag(coverage.country))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(coverage.country)
-                                            .font(.caption.weight(hasPending ? .bold : .semibold))
-                                            .foregroundStyle(hasPending ? Color.orange : Color.primary)
-                                            .lineLimit(1)
-                                        if coverage.isWorked {
-                                            HStack(spacing: 3) {
-                                                Text("\(coverage.confirmedBandCount) confirmed ·")
-                                                    .foregroundStyle(.secondary)
-                                                Text("\(coverage.workedUnconfirmedBandCount) pending")
-                                                    .foregroundStyle(hasPending ? Color.orange : .secondary)
-                                                    .fontWeight(hasPending ? .semibold : .regular)
-                                            }
-                                            .font(.caption2.monospacedDigit())
-                                        } else {
-                                            Text("Needed DXCC · \(coverage.neededBandCount) bands open")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
-
-                                    if hasPending {
-                                        HStack(spacing: 2) {
-                                            Image(systemName: "clock.fill")
-                                                .font(.system(size: 8))
-                                            Text("\(coverage.workedUnconfirmedBandCount)")
-                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        }
-                                        .foregroundStyle(Color.orange)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(Color.orange.opacity(0.14))
-                                        .clipShape(Capsule())
-                                    }
-
-                                    if isSelected {
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.bold())
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .frame(height: 43)
-                                .background(
-                                    isSelected
-                                        ? Color.accentColor.opacity(0.12)
-                                        : (hasPending ? Color.orange.opacity(0.08) : Color.clear)
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .frame(width: 250)
-                .frame(maxHeight: .infinity)
-                .background(Color(NSColor.textBackgroundColor))
-
-                Divider()
-
-                if let coverage = selectedCountryBandCoverage {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            Text(countryToFlag(coverage.country))
-                                .font(.title2)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(coverage.country)
-                                    .font(.headline)
-                                if let info = DXCCDatabase.allEntities.first(where: { $0.entityName == coverage.country }) {
-                                    Text("Band confirmation coverage · \(info.continent) · CQ Zone \(info.cqZone) · ITU Zone \(info.ituZone)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("Band confirmation coverage")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            Spacer()
-
-                            CountryBandSummaryChip(
-                                title: "Confirmed",
-                                value: coverage.confirmedBandCount,
-                                icon: "checkmark.circle.fill",
-                                color: .green
-                            )
-                            CountryBandSummaryChip(
-                                title: "Pending",
-                                value: coverage.workedUnconfirmedBandCount,
-                                icon: "clock.fill",
-                                color: .orange
-                            )
-                            CountryBandSummaryChip(
-                                title: "Needed",
-                                value: coverage.neededBandCount,
-                                icon: "scope",
-                                color: .secondary
-                            )
-
-                            Button {
-                                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text("Bands (\(AmateurBandSettings.shared.activeBands.count))")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
-                                .foregroundColor(.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open Settings > Bands to choose which amateur radio bands to monitor")
-                        }
-
-                        ScrollView {
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 118, maximum: 150), spacing: 8)],
-                                alignment: .leading,
-                                spacing: 8
-                            ) {
-                                ForEach(coverage.bands) { band in
-                                    CountryBandCoverageTile(item: band) {
-                                        showCountryBandQSOs(country: coverage.country, band: band)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "globe.desk.fill")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                        Text("No confirmed country matches this search.")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                    }
+            if isRefreshingSnapshot && currentSnapshot.countryBandCoverage.isEmpty {
+                ProgressView("Loading country/band coverage…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visibleCoverage.isEmpty {
+                ContentUnavailableView(
+                    countryBandSearchText.isEmpty ? "No countries in this view" : "No matching countries",
+                    systemImage: "globe.desk",
+                    description: Text("Choose another continent or coverage filter.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { geometry in
+                    let countryColumnWidth = min(220, max(150, geometry.size.width * 0.16))
+                    let totalsColumnWidth: CGFloat = 68
+                    let bandColumnWidth = max(
+                        38,
+                        (geometry.size.width - countryColumnWidth - totalsColumnWidth - 48) / CGFloat(AmateurBandSettings.coreBands.count)
+                    )
+
+                    ScrollView(.vertical) {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 3) {
+                                Text("DXCC ENTITY")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: countryColumnWidth, alignment: .leading)
+                                ForEach(AmateurBandSettings.coreBands, id: \.self) { band in
+                                    let confirmed = matrixSummary.confirmedByBand[band, default: 0]
+                                    let pending = matrixSummary.pendingByBand[band, default: 0]
+                                    VStack(spacing: 2) {
+                                        Text(band.uppercased())
+                                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        Text("\(confirmed)✓ · \(pending)◷")
+                                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                    .frame(width: bandColumnWidth, height: 34)
+                                    .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                                    .help("\(band.uppercased()): \(confirmed) confirmed countries, \(pending) pending countries")
+                                }
+                                Text("C/P/N")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: totalsColumnWidth)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .frame(width: geometry.size.width, alignment: .leading)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
+
+                            LazyVStack(spacing: 2) {
+                                ForEach(visibleCoverage) { coverage in
+                                    let rowSummary = matrixSummary.rowsByCountry[coverage.country]
+                                        ?? CountryBandMatrixRowSummary(confirmed: 0, pending: 0, needed: AmateurBandSettings.coreBands.count)
+                                    HStack(spacing: 3) {
+                                        HStack(spacing: 7) {
+                                            Text(countryToFlag(coverage.country)).frame(width: 22)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(coverage.country).font(.caption.weight(.semibold)).lineLimit(1)
+                                                Text("\(continentLabel(for: coverage.country)) · \(coverage.totalQSOs) QSOs")
+                                                    .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.leading, 5)
+                                        .frame(width: countryColumnWidth, height: 38, alignment: .leading)
+
+                                        ForEach(AmateurBandSettings.coreBands, id: \.self) { band in
+                                            let item = coverage.bands.first(where: { $0.band == band })
+                                                ?? CountryBandCoverageItem(band: band, state: .needed, qsoCount: 0, confirmedCount: 0)
+                                            if item.state == .needed {
+                                                Button {
+                                                    prepareCountryBandSKED(country: coverage.country, band: band)
+                                                } label: {
+                                                    CountryBandMatrixCell(item: item, width: bandColumnWidth, showsEmail: true)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help("Find operators in \(coverage.country) and prepare a SKED email for \(band)")
+                                                .accessibilityLabel("Find SKED operators for \(coverage.country) on \(band)")
+                                            } else {
+                                                Button {
+                                                    showCountryBandQSOs(country: coverage.country, band: item)
+                                                } label: {
+                                                    CountryBandMatrixCell(item: item, width: bandColumnWidth)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help(matrixCellHelp(country: coverage.country, item: item))
+                                                .accessibilityLabel("\(coverage.country), \(band), \(matrixCellHelp(country: coverage.country, item: item))")
+                                            }
+                                        }
+
+                                        HStack(spacing: 3) {
+                                            Text("\(rowSummary.confirmed)").foregroundStyle(.green)
+                                            Text("\(rowSummary.pending)").foregroundStyle(.orange)
+                                            Text("\(rowSummary.needed)").foregroundStyle(.secondary)
+                                        }
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                        .frame(width: totalsColumnWidth)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .frame(width: geometry.size.width, alignment: .leading)
+                                    .background(Color(NSColor.textBackgroundColor))
+                                    .overlay(alignment: .bottom) { Rectangle().fill(Color.secondary.opacity(0.10)).frame(height: 1) }
+                                }
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
                 }
+                .background(Color(NSColor.textBackgroundColor))
             }
-            .frame(maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
         .background(Color(NSColor.textBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.3), lineWidth: 1))
+    }
+
+    private func visibleCountryBandCoverage(
+        in coverage: [CountryBandCoverage],
+        summary: CountryBandMatrixSummary
+    ) -> [CountryBandCoverage] {
+        let query = countryBandSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return coverage
+            .filter { country in
+                let matchesQuery = query.isEmpty || CountryNameNormalizer.matchesSearch(country: country.country, query: query)
+                guard matchesQuery else { return false }
+                let row = summary.rowsByCountry[country.country]
+                switch countryBandCoverageScope {
+                case .worked: return row?.hasActivity == true
+                case .confirmed: return (row?.confirmed ?? 0) > 0
+                case .all: return true
+                case .needed: return row?.hasActivity != true
+                }
+            }
+            .sorted { lhs, rhs in
+                let lhsSummary = summary.rowsByCountry[lhs.country]
+                let rhsSummary = summary.rowsByCountry[rhs.country]
+                if lhsSummary?.hasActivity != rhsSummary?.hasActivity {
+                    return lhsSummary?.hasActivity == true
+                }
+                if lhsSummary?.confirmed != rhsSummary?.confirmed {
+                    return (lhsSummary?.confirmed ?? 0) > (rhsSummary?.confirmed ?? 0)
+                }
+                if lhsSummary?.pending != rhsSummary?.pending {
+                    return (lhsSummary?.pending ?? 0) > (rhsSummary?.pending ?? 0)
+                }
+                return lhs.country.localizedStandardCompare(rhs.country) == .orderedAscending
+            }
+    }
+
+    private func prepareCountryBandSKED(country: String, band: String) {
+        guard let dxcc = DXCCEntityCatalog.entity(named: country),
+              let entity = SKEDEntityCatalog.entities.first(where: { $0.code == dxcc.code }) else {
+            appState.alertTitle = "SKED target unavailable"
+            appState.alertMessage = "Could not map \(country) to a DXCC entity for operator discovery."
+            appState.showAlert = true
+            return
+        }
+        let continent = SKEDContactDiscovery.continents.first { _, name in
+            name.localizedCaseInsensitiveCompare(entity.region) == .orderedSame
+        }?.0 ?? (entity.region == "South America" ? "SA" : "EU")
+        appState.pendingSKEDDirectoryRequest = SKEDDirectoryRequest(
+            countryID: entity.id, continent: continent, band: band.lowercased()
+        )
+        appState.selectedTab = 7
+    }
+
+    private func continentLabel(for country: String) -> String {
+        CountryBandContinent(rawValue: continentCode(for: country))?.title ?? "Unknown"
+    }
+
+    private func matrixCellHelp(country: String, item: CountryBandCoverageItem) -> String {
+        switch item.state {
+        case .confirmed: return "\(country) · \(item.band): confirmed, \(item.confirmedCount) of \(item.qsoCount) QSOs confirmed"
+        case .worked: return "\(country) · \(item.band): pending, \(item.qsoCount) unconfirmed QSOs"
+        case .needed: return "\(country) · \(item.band): no QSO logged"
+        }
     }
 
     private var confirmedProgressView: some View {
@@ -1886,6 +2023,53 @@ struct CountryBandCoverageTile: View {
     }
 }
 
+private struct CountryBandMatrixCell: View {
+    let item: CountryBandCoverageItem
+    let width: CGFloat
+    var showsEmail = false
+
+    private var tint: Color {
+        switch item.state {
+        case .confirmed: return .green
+        case .worked: return .orange
+        case .needed: return .secondary
+        }
+    }
+
+    private var symbol: String {
+        switch item.state {
+        case .confirmed: return "checkmark"
+        case .worked: return "clock.fill"
+        case .needed: return showsEmail ? "envelope" : "minus"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Image(systemName: symbol)
+                .font(.system(size: showsEmail ? 9 : 8, weight: .bold))
+            Text(item.qsoCount == 0 ? "·" : "\(item.qsoCount)")
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .frame(width: width, height: 32)
+        .background(tint.opacity(item.state == .needed ? 0.06 : 0.12), in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(tint.opacity(0.18), lineWidth: 0.7))
+        .contentShape(RoundedRectangle(cornerRadius: 5))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.band): \(statusLabel), \(item.qsoCount) QSOs")
+    }
+
+    private var statusLabel: String {
+        switch item.state {
+        case .confirmed: return "confirmed"
+        case .worked: return "pending confirmation"
+        case .needed: return "no QSO"
+        }
+    }
+}
+
 struct UnconfirmedCountryButton: View {
     let band: String
     let countryStat: UnconfirmedCountryStatModel
@@ -2447,21 +2631,28 @@ struct StatBadgeCard: View {
     let color: Color
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Image(systemName: icon)
                     .foregroundColor(color)
-                Spacer()
+                    .font(.caption)
+                Text(value)
+                    .font(.system(.title3, design: .monospaced))
+                    .bold()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
             }
-            Text(value)
-                .font(.system(.title2, design: .monospaced))
-                .bold()
             Text(title)
                 .font(.caption2)
                 .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .help(title)
         }
-        .padding(8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 60, alignment: .leading)
         .background(Color(NSColor.controlBackgroundColor))
         .cornerRadius(8)
         .overlay(
@@ -2524,6 +2715,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
     let countryStatistics: [CountryStatModel]
     let unconfirmedBandCountryStatistics: [UnconfirmedBandCountryStatModel]
     let countryBandCoverage: [CountryBandCoverage]
+    fileprivate let countryBandMatrixSummaries: [String: CountryBandMatrixSummary]
     let dxccPlannerEntities: [DXCCPlannerEntity]
     let progressSummary: ConfirmedProgressSummary
 
@@ -2547,6 +2739,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
         countryStatistics: [],
         unconfirmedBandCountryStatistics: [],
         countryBandCoverage: [],
+        countryBandMatrixSummaries: ["All": CountryBandMatrixSummary(coverage: [])],
         dxccPlannerEntities: DXCCPlannerCoverageBuilder.make(records: []),
         progressSummary: ConfirmedProgressSummary(
             todayCount: 0,
@@ -2657,6 +2850,7 @@ nonisolated struct StatisticsSnapshot: Sendable {
             countryStatistics: countryStatistics,
             unconfirmedBandCountryStatistics: unconfirmedStatistics,
             countryBandCoverage: opportunityIndex.countryBandCoverage,
+            countryBandMatrixSummaries: CountryBandMatrixSummary.summariesByContinent(for: opportunityIndex.countryBandCoverage),
             dxccPlannerEntities: dxccPlannerEntities,
             progressSummary: progressSummary
         )

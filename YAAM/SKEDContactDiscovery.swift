@@ -1,5 +1,11 @@
 import Foundation
 
+nonisolated struct SKEDDirectoryRequest: Equatable, Sendable {
+    let countryID: String
+    let continent: String
+    let band: String
+}
+
 /// Band history describes observed contacts, never a promise of present availability.
 nonisolated struct SKEDDiscoveryContact: Identifiable, Sendable {
     var id: String { operatorInfo.callsign }

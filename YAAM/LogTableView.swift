@@ -144,6 +144,7 @@ struct LogTableView: View {
     @State private var showBackToTop: Bool = false
     @State private var tableScrollView: NSScrollView? = nil
     @State private var databasePagedRecords: [QSORecordModel] = []
+    @State private var databasePagedTotalCount = 0
     @State private var isLoadingDatabasePage = false
     @State private var databasePageError: String?
     @State private var databasePageRequestID: UUID?
@@ -152,7 +153,7 @@ struct LogTableView: View {
     private var canUseDatabasePaging: Bool {
         guard appState.isMasterMode,
               let profileID = appState.activeStationProfileID,
-              appState.loadedWorkspaceProfileID == profileID,
+              (appState.loadedWorkspaceProfileID == profileID || appState.isLoadingMasterWorkspace),
               appState.logbookDatabase != nil,
               appState.sortHeader == "QSO_DATE",
               !appState.sortAscending else { return false }
@@ -161,9 +162,9 @@ struct LogTableView: View {
     }
 
     private var databasePageTaskKey: String {
-        guard canUseDatabasePaging,
-              let profileID = appState.loadedWorkspaceProfileID else { return "in-memory" }
-        return "database-\(profileID.uuidString)-\(appState.qsoRecordsRevision)"
+        let activeProfile = appState.activeStationProfileID?.uuidString ?? "none"
+        let loadedProfile = appState.loadedWorkspaceProfileID?.uuidString ?? "unloaded"
+        return "\(activeProfile)-\(loadedProfile)-\(appState.qsoRecordsRevision)-\(canUseDatabasePaging)"
     }
 
     private var homeCoordinate: GeoCoordinate? {
@@ -211,7 +212,7 @@ struct LogTableView: View {
             ? databasePagedRecords
             : Array(appState.filteredRecords.prefix(inMemoryDisplayedLimit))
         let totalVisibleRecordCount = usesDatabasePaging
-            ? appState.qsoRecords.count
+            ? max(databasePagedTotalCount, appState.qsoRecords.count)
             : appState.filteredRecords.count
         let currentPinned = cachedPinnedHeaders.isEmpty ? pinnedHeaders : cachedPinnedHeaders
         let currentUnpinned = cachedUnpinnedHeaders.isEmpty ? unpinnedHeaders : cachedUnpinnedHeaders
@@ -962,7 +963,7 @@ struct LogTableView: View {
                 todayConfirmedBanner
             }
 
-            if appState.isLoading && appState.qsoRecords.isEmpty {
+            if appState.isLoading && appState.qsoRecords.isEmpty && !canUseDatabasePaging {
                 VStack(spacing: 16) {
                     ProgressView("Processing Log File...")
                         .progressViewStyle(.circular)
@@ -1079,7 +1080,7 @@ struct LogTableView: View {
                                             }
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 18)
-                                        } else if visibleRecords.count < totalVisibleRecordCount {
+                                        } else if visibleRecords.count < totalVisibleRecordCount && !(isLoadingDatabasePage && visibleRecords.isEmpty) {
                                             VStack(spacing: 6) {
                                                 Text("Showing \(visibleRecords.count.formatted()) of \(totalVisibleRecordCount.formatted()) QSOs")
                                                     .font(.caption.monospacedDigit())
@@ -1329,9 +1330,6 @@ struct LogTableView: View {
             restoreColumnVisibility()
             refreshHeaderCaches()
             inMemoryDisplayedLimit = LogTableLayout.pageSize
-            if canUseDatabasePaging, !databasePagedRecords.isEmpty {
-                Task { await loadNextDatabasePage(reset: true) }
-            }
         }
         .task(id: databasePageTaskKey) {
             guard canUseDatabasePaging else { return }
@@ -1371,14 +1369,17 @@ struct LogTableView: View {
     @MainActor
     private func loadNextDatabasePage(reset: Bool) async {
         guard canUseDatabasePaging,
-              let profileID = appState.loadedWorkspaceProfileID,
+              let profileID = appState.loadedWorkspaceProfileID ?? (appState.isLoadingMasterWorkspace ? appState.activeStationProfileID : nil),
               let database = appState.logbookDatabase else { return }
 
         let expectedRevision = appState.qsoRecordsRevision
         let requestID = UUID()
         let pageSize = LogTableLayout.pageSize
         databasePageRequestID = requestID
-        if reset { databasePagedRecords = [] }
+        if reset {
+            databasePagedRecords = []
+            databasePagedTotalCount = 0
+        }
         databasePageError = nil
         isLoadingDatabasePage = true
         let offset = reset ? 0 : databasePagedRecords.count
@@ -1391,7 +1392,7 @@ struct LogTableView: View {
         }
 
         do {
-            let persistedPage = try await Task.detached(priority: .userInitiated) {
+            let pageResult = try await Task.detached(priority: .userInitiated) {
                 try database.loadWorkspacePage(
                     profileID: profileID,
                     limit: pageSize,
@@ -1405,9 +1406,10 @@ struct LogTableView: View {
                   appState.qsoRecordsRevision == expectedRevision,
                   canUseDatabasePaging else { return }
 
-            let page = persistedPage.map {
+            let page = pageResult.records.map {
                 QSORecordModel(id: $0.id, index: $0.index, fields: $0.fields)
             }
+            databasePagedTotalCount = pageResult.totalCount
             if reset {
                 databasePagedRecords = page
             } else {

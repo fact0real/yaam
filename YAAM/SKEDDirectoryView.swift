@@ -38,6 +38,7 @@ struct SKEDDirectoryView: View {
     @State private var discoveryUsesLocalCatalog = false
     @State private var discoveryGeography: SKEDGeographyCatalog?
     @State private var discoveryContacts: [SKEDDiscoveryContact] = []
+    @State private var discoveryTarget: SKEDDirectoryRequest?
     @State private var pendingDiscovery: ([SKEDDiscoveryContact], Set<String>)?
     @State private var regionID = "me"
     @State private var countryISO = "ir"
@@ -273,6 +274,8 @@ struct SKEDDirectoryView: View {
         .task(id: "discovery-\(showDiscovery)-\(appState.skedRecordsRevision)-\(appState.activeStationProfile?.normalizedCallsign ?? "")") {
             if showDiscovery { await prepareDiscovery(refresh: true) }
         }
+        .onAppear { consumePendingDiscoveryTarget() }
+        .onChange(of: appState.pendingSKEDDirectoryRequest) { _, _ in consumePendingDiscoveryTarget() }
         .task(id: geographyRefreshID) { await loadGeography() }
         .task(id: "\(destinationKey)-\(directoryDestination ?? "local")-\(category)-\(refreshID)") { await load() }
         .task(id: "\(destinationKey)-\(appState.qsoRecordsRevision)-\(directory?.operators.map(\.callsign).joined(separator: ",") ?? "")") {
@@ -290,6 +293,7 @@ struct SKEDDirectoryView: View {
                 })
         }
         .sheet(isPresented: $showDiscovery, onDismiss: {
+            discoveryTarget = nil
             if let (contacts, bands) = pendingDiscovery {
                 pendingDiscovery = nil
                 guard appState.skedHistoryRevision == discoveryLogRevision else {
@@ -306,7 +310,10 @@ struct SKEDDirectoryView: View {
                 countryHistory: discoveryCountryHistory, usesLocalCatalog: discoveryUsesLocalCatalog, logChanged: appState.skedHistoryRevision != discoveryLogRevision,
                 logSnapshotRevision: discoverySnapshotRevision,
                 token: CredentialVault.value(for: .qrzRankAPIToken), userAgent: "YAAM-macOS/\(appState.currentVersion)",
-                stationCallsign: appState.activeStationProfile?.normalizedCallsign ?? "") {
+                stationCallsign: appState.activeStationProfile?.normalizedCallsign ?? "",
+                initialContinent: discoveryTarget?.continent,
+                initialCountryID: discoveryTarget?.countryID,
+                initialBands: discoveryTarget.map { [$0.band] }) {
                     pendingDiscovery = ($0, $1)
                 }
         }
@@ -1097,6 +1104,17 @@ struct SKEDDirectoryView: View {
             guard !Task.isCancelled else { return }
             geographyError = error.localizedDescription
         }
+    }
+
+    private func consumePendingDiscoveryTarget() {
+        guard let request = appState.pendingSKEDDirectoryRequest else { return }
+        appState.pendingSKEDDirectoryRequest = nil
+        discoveryTarget = request
+        if let entity = SKEDEntityCatalog.entity(for: request.countryID) {
+            regionID = entity.region == "South America" ? "sam" : request.continent.lowercased()
+            countryISO = request.countryID
+        }
+        Task { await prepareDiscovery(refresh: false) }
     }
 
     private func prepareDiscovery(refresh: Bool = false) async {

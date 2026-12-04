@@ -233,6 +233,79 @@ nonisolated enum DuplicateQSOAnalyzer {
 }
 
 extension AppState {
+    private var automaticDuplicateCleanupInterval: TimeInterval { 6 * 60 * 60 }
+
+    func configureAutomaticDuplicateCleanup() {
+        automaticDuplicateCleanupTimer?.invalidate()
+        automaticDuplicateCleanupTimer = Timer.scheduledTimer(withTimeInterval: automaticDuplicateCleanupInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runAutomaticDuplicateCleanupIfNeeded()
+            }
+        }
+    }
+
+    func scheduleAutomaticDuplicateCleanup(after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.runAutomaticDuplicateCleanupIfNeeded()
+        }
+    }
+
+    private func runAutomaticDuplicateCleanupIfNeeded() {
+        guard isMasterMode,
+              let profileID = activeStationProfileID,
+              loadedWorkspaceProfileID == profileID,
+              !qsoRecords.isEmpty,
+              !isLoading,
+              !isSyncingAPI,
+              !isAnalyzingDuplicates else { return }
+
+        let preferenceKey = "lastAutomaticDuplicateCleanup.\(profileID.uuidString.lowercased())"
+        if let lastRun = UserDefaults.standard.object(forKey: preferenceKey) as? Date,
+           Date().timeIntervalSince(lastRun) < automaticDuplicateCleanupInterval {
+            return
+        }
+
+        let records = qsoRecords
+        let revision = qsoRecordsRevision
+        isAnalyzingDuplicates = true
+        Task { @MainActor [weak self] in
+            let review = await Task.detached(priority: .utility) {
+                DuplicateQSOAnalyzer.analyze(records: records, stationProfileID: profileID)
+            }.value
+            guard let self else { return }
+            self.isAnalyzingDuplicates = false
+            guard self.activeStationProfileID == profileID,
+                  self.loadedWorkspaceProfileID == profileID,
+                  self.qsoRecordsRevision == revision,
+                  self.isMasterMode else { return }
+
+            let preferenceKey = "lastAutomaticDuplicateCleanup.\(profileID.uuidString.lowercased())"
+            guard !review.groups.isEmpty else {
+                UserDefaults.standard.set(Date(), forKey: preferenceKey)
+                return
+            }
+
+            var fullReview = review
+            fullReview.selectedGroupIDs = Set(review.groups.map(\.id))
+            guard fullReview.selectedRemovalCount > 0,
+                  self.createDestructiveCheckpointIfNeeded(reason: "Before scheduled duplicate QSO consolidation") else { return }
+
+            let result = DuplicateQSOAnalyzer.clean(records: records, review: fullReview)
+            guard result.removedCount > 0 else {
+                UserDefaults.standard.set(Date(), forKey: preferenceKey)
+                return
+            }
+            self.qsoRecords = self.excludingSelfContacts(result.records)
+            self.selectedRecordIDs.subtract(Set(fullReview.selectedGroups.flatMap(\.recordIDs)))
+            self.autoSaveActiveWorkspace(replaceMissingRecords: true)
+            self.refreshAwardProgress()
+            self.updateMobileCompanionSnapshot()
+            self.refreshDatabaseSafetyState()
+            UserDefaults.standard.set(Date(), forKey: preferenceKey)
+            self.appendLog("Scheduled duplicate cleanup consolidated \(result.mergedGroupCount) group(s) and removed \(result.removedCount) redundant QSO row(s). A recovery point was created first.")
+        }
+    }
+
     func prepareDuplicateReview() {
         guard !qsoRecords.isEmpty, !isAnalyzingDuplicates else { return }
         let records = qsoRecords

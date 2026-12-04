@@ -1891,6 +1891,7 @@ class AppState: NSObject, ObservableObject {
     private var isSDRControlSyncRunning = false
     private var externalADIFSyncTimer: Timer?
     private var isExternalADIFSyncRunning = false
+    var automaticDuplicateCleanupTimer: Timer?
     private var rankHistorySyncCancellables = Set<AnyCancellable>()
     private var rankHistoryLastAttempt: Date?
     private var rankHistoryNeedsResync = false
@@ -2070,6 +2071,8 @@ class AppState: NSObject, ObservableObject {
     @Published var isMasterMode: Bool = true {
         didSet { if oldValue != isMasterMode { refreshQSLGraylist() } }
     }
+    @Published private(set) var isLoadingMasterWorkspace = false
+    private var masterWorkspaceLoadID = UUID()
 
     var logbookDatabase: LogbookDatabase?
     @Published var stationProfiles: [StationProfile] = []
@@ -2197,6 +2200,7 @@ class AppState: NSObject, ObservableObject {
     }
     @Published var recentLogFiles: [URL] = []
     @Published var selectedTab: Int = 8
+    @Published var pendingSKEDDirectoryRequest: SKEDDirectoryRequest?
     @Published var convertSource: Int = 0 // 0: External File, 1: YAAM Database
     @Published var convertDatabaseProfileID: UUID? = nil // nil: All Station Profiles / Full Database
     
@@ -2225,7 +2229,7 @@ class AppState: NSObject, ObservableObject {
         super.init()
         migrateEmailTemplateReferences()
         configurePersistentStorage()
-        loadMasterLogbook()
+        loadMasterLogbookInBackground()
         loadRankHistory()
         loadQRZIncomingCache()
         loadDailyRankQuota()
@@ -2235,6 +2239,7 @@ class AppState: NSObject, ObservableObject {
         configureExternalADIFAutoSync()
         configureSDRControlPeriodicSync()
         configureQRZEmailBackfillTimer()
+        configureAutomaticDuplicateCleanup()
         loadSyncCenterState()
         configureUnifiedSyncSchedule()
         loadContestSession()
@@ -3837,6 +3842,64 @@ class AppState: NSObject, ObservableObject {
             self.tableHeaders = ["QSO_DATE", "TIME_ON", "CALL", "BAND", "MODE", "FREQ", "RST_SENT", "RST_RCVD", "COUNTRY", "COMMENT"]
             self.refreshEmailHistoryColumns()
             self.appendLog("Created new empty Master Logbook for \(currentStationCallsign).")
+        }
+    }
+
+    /// Fetches the protected workspace away from the main actor so opening the log table stays responsive.
+    func loadMasterLogbookInBackground() {
+        guard let database = logbookDatabase, let profileID = activeStationProfileID else {
+            loadMasterLogbook()
+            return
+        }
+
+        let loadID = UUID()
+        masterWorkspaceLoadID = loadID
+        isMasterMode = true
+        loadedWorkspaceProfileID = nil
+        loadedFileURL = nil
+        loadedFileName = "Master Log · \(currentStationCallsign)"
+        selectedRecordIDs.removeAll()
+        isLoadingMasterWorkspace = true
+        isLoading = true
+
+        Task { @MainActor [weak self] in
+            do {
+                let workspace = try await Task.detached(priority: .userInitiated) {
+                    let workspace = try database.loadWorkspace(profileID: profileID)
+                    let storedCount = try database.qsoCount(profileID: profileID)
+                    guard storedCount == workspace.records.count else {
+                        throw LogbookDatabaseError.unavailable(
+                            "The database contains \(storedCount) QSOs, but only \(workspace.records.count) could be decoded. Loading was stopped to protect your log."
+                        )
+                    }
+                    return workspace
+                }.value
+
+                guard let self,
+                      self.masterWorkspaceLoadID == loadID,
+                      self.activeStationProfileID == profileID else { return }
+                self.tableHeaders = workspace.headers.isEmpty
+                    ? ["QSO_DATE", "TIME_ON", "CALL", "BAND", "MODE", "FREQ", "RST_SENT", "RST_RCVD", "COUNTRY", "COMMENT"]
+                    : workspace.headers
+                self.qsoRecords = self.excludingSelfContacts(workspace.records.enumerated().map { offset, record in
+                    QSORecordModel(id: record.id, index: offset + 1, fields: record.fields)
+                })
+                self.loadedWorkspaceProfileID = profileID
+                self.refreshEmailHistoryColumns()
+                self.restoreLostQSLMarks()
+                self.appendLog("Loaded \(self.qsoRecords.count) QSOs for station profile \(self.currentStationCallsign) from the protected database.")
+                self.isLoadingMasterWorkspace = false
+                self.isLoading = false
+                self.scheduleAutomaticDuplicateCleanup(after: 45)
+            } catch {
+                guard let self, self.masterWorkspaceLoadID == loadID else { return }
+                self.isLoadingMasterWorkspace = false
+                self.isLoading = false
+                self.loadedWorkspaceProfileID = nil
+                self.databaseStatus = error.localizedDescription
+                self.appendLog("Database workspace load failed: \(error.localizedDescription)")
+                self.loadMasterLogbook()
+            }
         }
     }
     

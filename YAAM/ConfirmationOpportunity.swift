@@ -243,6 +243,9 @@ nonisolated struct ConfirmationOpportunityIndex: Sendable {
     }
 
     private static func orderedBandUniverse(observedBands: Set<String>) -> [String] {
-        AmateurBandSettings.savedOrderedActiveBands(observedBands: observedBands)
+        let coreBands = AmateurBandSettings.coreBands
+        let coreBandSet = Set(coreBands)
+        let configuredBands = AmateurBandSettings.savedOrderedActiveBands(observedBands: observedBands)
+        return coreBands + configuredBands.filter { !coreBandSet.contains($0) }
     }
 }

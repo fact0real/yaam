@@ -118,3 +118,12 @@ Selected-QSO confirmation checks gate one-QSO resend offers on a fresh absent re
 Current download: `/releases/YAAM-1.37.73-macOS.zip`, 32,830,547 bytes, SHA-256 `ab6e4fcababbea4272c2f3618e2c5620be5f821f1cb1248bf8f3d651bfccd1dc`. Corresponding source: `/releases/YAAM-1.37.73-source.zip`; release notes: `/updates/release-1.37.73.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.73 .
 
 Restores row-level lazy rendering in the Log Table. The previous nested 128-row eager groups caused high CPU in SwiftUI AttributeGraph and could leave the main window unresponsive with large logs. The 100-QSO page limit and load-more controls remain. Ad-hoc-signed, non-notarized developer preview.
+
+
+## 1.37.74 (224) — faster LogBook and country-band planning
+
+Current download: `/releases/YAAM-1.37.74-macOS.zip`; corresponding source: `/releases/YAAM-1.37.74-source.zip`; release notes: `/updates/release-1.37.74.html`; GitHub: https://github.com/fact0real/yaam/releases/tag/v1.37.74 .
+
+Binary archive: 32,861,381 bytes, SHA-256 `4be5202c1b5a3ea92a883de596a0942c858cde9a66973044e7141ffb49055de2` (matched to the signed GitHub asset).
+
+The LogBook displays recent QSOs while loading the station workspace in the background, and reads table pages from SQLite without blocking its writer. Scheduled duplicate consolidation makes a recovery point first. Statistics adds a searchable country-band matrix by continent with direct QSO and SKED actions. This remains an ad-hoc-signed, non-notarized developer preview.

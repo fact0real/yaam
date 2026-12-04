@@ -9,9 +9,28 @@ nonisolated struct QSORecordModel {
 
 @main struct RussianEntityGroupingRegression {
     static func main() {
+        let completeDXCCCoverage = ConfirmationOpportunityIndex(records: [])
+        precondition(completeDXCCCoverage.countryBandCoverage.count == 340, "Default coverage must include every active DXCC entity")
+
         func country(_ name: String, _ dxcc: String, call: String = "UA9ABC") -> String {
             ConfirmationOpportunityIndex.normalizedCountry(for: QSORecordModel(fields: ["COUNTRY": name, "DXCC": dxcc, "CALL": call]))
         }
+        let defaults = UserDefaults.standard
+        let bandsKey = AmateurBandSettings.userDefaultsKey
+        let autoIncludeKey = AmateurBandSettings.autoIncludeKey
+        let previousBands = defaults.object(forKey: bandsKey)
+        let previousAutoInclude = defaults.object(forKey: autoIncludeKey)
+        defaults.set(["2m"], forKey: bandsKey)
+        defaults.set(false, forKey: autoIncludeKey)
+        let fixedCoreBands = ConfirmationOpportunityIndex(records: [
+            QSORecordModel(fields: ["COUNTRY": "Germany", "DXCC": "230", "BAND": "20m"])
+        ], allKnownEntities: [])
+        let germany = fixedCoreBands.countryBandCoverage[0]
+        precondition(AmateurBandSettings.coreBands.allSatisfy { band in germany.bands.contains { $0.band == band } })
+        precondition(germany.bands.first { $0.band == "20m" }?.state == .worked, "A core band stays visible when disabled in settings")
+        if let previousBands { defaults.set(previousBands, forKey: bandsKey) } else { defaults.removeObject(forKey: bandsKey) }
+        if let previousAutoInclude { defaults.set(previousAutoInclude, forKey: autoIncludeKey) } else { defaults.removeObject(forKey: autoIncludeKey) }
+
         precondition(country("Russia", "15") == "Asiatic Russia")
         precondition(country("Russia", "54") == "European Russia")
         precondition(country("Russian Federation", "54", call: "UA9ABC/EA") == "European Russia", "Explicit entity wins over portable prefix")
