@@ -177,16 +177,21 @@ struct QRZWebViewStore: NSViewRepresentable {
                         let name = $0.name.lowercased()
                         return name.contains("session") || name.contains("remember") || name.contains("login")
                     }
+                    // QRZ may rename its session cookie. When its own account/profile link is present,
+                    // any unexpired QRZ cookie can accompany that stronger authenticated-page evidence.
+                    let hasAuthenticatedCookie = session || (evidence["account"] == true && !qrzCookies.isEmpty)
                     let state = QRZAuthenticationPolicy.evaluate(url: pageURL, logout: evidence["logout"] == true,
-                        loginForm: evidence["loginForm"] == true, challenge: evidence["challenge"] == true, sessionCookie: session)
+                        account: evidence["account"] == true,
+                        loginForm: evidence["loginForm"] == true, challenge: evidence["challenge"] == true, sessionCookie: hasAuthenticatedCookie)
                     self.parent.authState = state
                     if state == .authenticated {
                         self.parent.statusText = "Authenticated QRZ account verified. Saving its session…"
                         self.attempt.saved(self.parent.onCookieCaptured(qrzCookies))
                     } else {
+                        let evidenceSummary = "QRZ check: account \(evidence["account"] == true ? "yes" : "no"), logout action \(evidence["logout"] == true ? "yes" : "no"), session cookie \(session ? "yes" : "no"), QRZ cookies \(qrzCookies.count), sign-in form \(evidence["loginForm"] == true ? "yes" : "no"), challenge \(evidence["challenge"] == true ? "yes" : "no")."
                         self.parent.statusText = state == .challenge
                             ? "Complete MFA or the browser challenge here. This window stays open until the account is verified."
-                            : "Continue signing in here, then select Verify & Save. A pre-login cookie is not proof of authentication."
+                            : "QRZ has not confirmed the signed-in account yet. \(evidenceSummary)"
                     }
                 }
             }

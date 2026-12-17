@@ -105,7 +105,7 @@ private enum WorkspaceData {
     }
 
     static func flag(_ record: QSORecordModel) -> String {
-        DXCCDatabase.resolve(callsign: record["CALL"]).flagEmoji
+        DXCCDatabase.resolve(callsign: record["CALL"], country: record["COUNTRY"]).flagEmoji
     }
 
     private static let entityFlags: [String: String] = DXCCDatabase.allEntities.reduce(into: [:]) { flags, entity in
@@ -263,7 +263,7 @@ private struct WorkspaceLogResult: Sendable {
             let call = record["CALL"]
             let marker = Globe3DMarker(
                 callsign: call,
-                flag: DXCCDatabase.resolve(callsign: call).flagEmoji,
+                flag: DXCCDatabase.resolve(callsign: call, country: record["COUNTRY"]).flagEmoji,
                 coordinate: coordinate,
                 grid: record["GRIDSQUARE"],
                 band: record["BAND"],

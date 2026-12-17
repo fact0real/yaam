@@ -6,6 +6,14 @@ nonisolated struct LogTableColumnWindow: Equatable {
     let range: Range<Int>
     let leadingWidth: CGFloat
     let trailingWidth: CGFloat
+    let scale: CGFloat
+
+    init(range: Range<Int>, leadingWidth: CGFloat, trailingWidth: CGFloat, scale: CGFloat = 1) {
+        self.range = range
+        self.leadingWidth = leadingWidth
+        self.trailingWidth = trailingWidth
+        self.scale = scale
+    }
 }
 
 nonisolated struct LogTableColumnLayout {

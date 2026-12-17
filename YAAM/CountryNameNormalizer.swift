@@ -9,6 +9,32 @@ import Foundation
 /// formal-name variants that represent the same country or DXCC entity.
 /// Distinct DXCC entities are intentionally not collapsed into a parent state.
 nonisolated enum CountryNameNormalizer {
+    private final class LookupCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: String] = [:]
+
+        func value(for key: String, compute: () -> String) -> String {
+            lock.lock()
+            if let cached = values[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let result = compute()
+
+            lock.lock()
+            if values.count < 2_048 {
+                values[key] = result
+            }
+            lock.unlock()
+            return result
+        }
+    }
+
+    private static let canonicalNameCache = LookupCache()
+    private static let canonicalKeyCache = LookupCache()
+
     private static let aliasGroups: [(canonical: String, aliases: [String])] = [
         ("Germany", [
             "Federal Republic of Germany", "Federal Rep of Germany",
@@ -53,6 +79,7 @@ nonisolated enum CountryNameNormalizer {
         ("Moldova", ["Republic of Moldova"]),
         ("Ireland", ["Republic of Ireland", "Eire"]),
         ("Iran", ["Islamic Republic of Iran", "Iran, Islamic Republic of"]),
+        ("Pakistan", ["Pakistan (Islamic Rep of)"]),
         ("Taiwan", ["Republic of China", "ROC", "Chinese Taipei", "Formosa", "Taiwan, Province of China"]),
         ("Turkey", ["Turkiye", "Türkiye", "Republic of Turkiye", "Republic of Türkiye"]),
         ("Syria", ["Syrian Arab Republic"]),
@@ -75,8 +102,10 @@ nonisolated enum CountryNameNormalizer {
         ("Palestine", ["State of Palestine", "Palestinian Territory", "Palestinian Territories"]),
         ("North Macedonia", [
             "Macedonia", "Republic of North Macedonia",
+            "North Macedonia (Republic of)",
             "The Former Yugoslav Republic of Macedonia", "FYROM"
         ]),
+        ("Uzbekistan", ["UJ-UM Uzbekistan"]),
         ("Republic of the Congo", [
             "Republic of Congo", "Congo Republic", "Congo (Republic of the)",
             "Congo, Republic of the"
@@ -105,7 +134,7 @@ nonisolated enum CountryNameNormalizer {
         ("Rotuma Island", ["Rotuma"]),
         ("Western Kiribati", ["West Kiribati"]),
         ("Curacao", ["Curaçao"]),
-        ("Reunion", ["Réunion", "Reunion Island", "Réunion Island"]),
+        ("Reunion", ["Réunion", "Reunion Island", "Réunion Island", "Reunion Is.", "Reunion I."]),
         ("Aland Islands", ["Åland Islands", "Aland Is.", "Åland Is.", "Aland"]),
         ("Sao Tome and Principe", ["São Tomé and Príncipe", "Sao Tome & Principe"]),
         ("Trinidad and Tobago", ["Trinidad & Tobago"]),
@@ -138,7 +167,8 @@ nonisolated enum CountryNameNormalizer {
         ("Papua New Guinea", ["PNG", "Papua N.G."]),
         ("Dominican Republic", ["Dom. Rep.", "Dominican Rep."]),
         ("Equatorial Guinea", ["Eq. Guinea", "Republic of Equatorial Guinea"]),
-        ("Central African Republic", ["CAR", "C.A.R.", "Central African Rep."])
+        ("Central African Republic", ["CAR", "C.A.R.", "Central Africa", "Central African Rep."]),
+        ("Seychelles", ["Seychelles Is.", "Seychelles Islands"])
     ]
 
     private static let aliasMap: [String: String] = {
@@ -152,17 +182,21 @@ nonisolated enum CountryNameNormalizer {
     }()
 
     static func canonicalName(_ rawValue: String) -> String {
-        let cleaned = cleanedDisplayValue(rawValue)
-        guard !cleaned.isEmpty else { return "" }
-        if let canonical = aliasMap[rawComparisonKey(cleaned)] {
-            return canonical
+        canonicalNameCache.value(for: rawValue) {
+            let cleaned = cleanedDisplayValue(rawValue)
+            guard !cleaned.isEmpty else { return "" }
+            if let canonical = aliasMap[rawComparisonKey(cleaned)] {
+                return canonical
+            }
+            return normalizedFallbackCase(cleaned)
         }
-        return normalizedFallbackCase(cleaned)
     }
 
     /// Stable key for grouping, filtering, and lookups after alias resolution.
     static func canonicalKey(_ rawValue: String) -> String {
-        rawComparisonKey(canonicalName(rawValue))
+        canonicalKeyCache.value(for: rawValue) {
+            rawComparisonKey(canonicalName(rawValue))
+        }
     }
 
     /// All known aliases for a country (including canonical name)

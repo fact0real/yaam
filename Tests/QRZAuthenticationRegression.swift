@@ -2,8 +2,8 @@
 import Foundation
 @main struct QRZAuthenticationRegression {
     static func main() {
-        func state(_ path: String = "/db/W1AW", logout: Bool = false, login: Bool = false, challenge: Bool = false, cookie: Bool = false, host: String = "www.qrz.com", scheme: String = "https") -> QRZAuthenticationState {
-            QRZAuthenticationPolicy.evaluate(url: URL(string: "\(scheme)://\(host)\(path)"), logout: logout, loginForm: login, challenge: challenge, sessionCookie: cookie)
+        func state(_ path: String = "/db/W1AW", logout: Bool = false, account: Bool = false, login: Bool = false, challenge: Bool = false, cookie: Bool = false, host: String = "www.qrz.com", scheme: String = "https") -> QRZAuthenticationState {
+            QRZAuthenticationPolicy.evaluate(url: URL(string: "\(scheme)://\(host)\(path)"), logout: logout, account: account, loginForm: login, challenge: challenge, sessionCookie: cookie)
         }
         precondition(state(cookie: true) == .signIn, "A pre-auth cookie cannot close sign-in")
         precondition(state("/login", logout: true, cookie: true) == .signIn)
@@ -11,6 +11,7 @@ import Foundation
         precondition(state(logout: true, challenge: true, cookie: true) == .challenge)
         precondition(state(logout: true, login: true, cookie: true) == .signIn)
         precondition(state(logout: true) == .signIn, "An expired/missing cookie must not succeed")
+        precondition(state(account: true, cookie: true) == .authenticated, "A trusted QRZ account link plus a valid session cookie should verify a signed-in page even when its logout token is hidden")
         precondition(state(logout: true, cookie: true) == .authenticated)
         precondition(state(logout: true, cookie: true, host: "qrz.com.attacker.test") == .failed)
         precondition(state(logout: true, cookie: true, host: "notqrz.com") == .failed)

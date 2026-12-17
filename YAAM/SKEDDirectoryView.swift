@@ -39,7 +39,7 @@ struct SKEDDirectoryView: View {
     @State private var discoveryGeography: SKEDGeographyCatalog?
     @State private var discoveryContacts: [SKEDDiscoveryContact] = []
     @State private var discoveryTarget: SKEDDirectoryRequest?
-    @State private var pendingDiscovery: ([SKEDDiscoveryContact], Set<String>)?
+    @State private var pendingDiscovery: ([SKEDDiscoveryContact], [String: Set<String>])?
     @State private var regionID = "me"
     @State private var countryISO = "ir"
     @State private var showSouthAmericaEntities = false
@@ -294,13 +294,13 @@ struct SKEDDirectoryView: View {
         }
         .sheet(isPresented: $showDiscovery, onDismiss: {
             discoveryTarget = nil
-            if let (contacts, bands) = pendingDiscovery {
+            if let (contacts, bandsByCallsign) = pendingDiscovery {
                 pendingDiscovery = nil
                 guard appState.skedHistoryRevision == discoveryLogRevision else {
                     errorMessage = "Your log changed. Search history was refreshed; select your contacts again before preparing invitations."
                     return
                 }
-                for contact in contacts { bandPlans[contact.id] = bands }
+                for contact in contacts { bandPlans[contact.id] = bandsByCallsign[contact.id, default: []] }
                 openComposer(for: contacts.map(\.operatorInfo))
                 composeSelection?.destinations = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, $0) })
                 saveBandPlans()
@@ -313,8 +313,14 @@ struct SKEDDirectoryView: View {
                 stationCallsign: appState.activeStationProfile?.normalizedCallsign ?? "",
                 initialContinent: discoveryTarget?.continent,
                 initialCountryID: discoveryTarget?.countryID,
-                initialBands: discoveryTarget.map { [$0.band] }) {
-                    pendingDiscovery = ($0, $1)
+                initialCountryBands: discoveryTarget?.isCountryBandBatch == true ? discoveryTarget?.bandsByCountry : nil,
+                initialBands: discoveryTarget.map { target in
+                    target.isCountryBandBatch ? Set(target.bandsByCountry.values.flatMap { $0 }) : [target.band]
+                }) { contacts, selectedBands in
+                    let plans = Dictionary(uniqueKeysWithValues: contacts.map { contact in
+                        (contact.id, discoveryTarget?.bandsByCountry[contact.countryISO] ?? selectedBands)
+                    })
+                    pendingDiscovery = (contacts, plans)
                 }
         }
         .sheet(item: $selectedOperator) { item in
@@ -1112,6 +1118,10 @@ struct SKEDDirectoryView: View {
         discoveryTarget = request
         if let entity = SKEDEntityCatalog.entity(for: request.countryID) {
             regionID = entity.region == "South America" ? "sam" : request.continent.lowercased()
+            countryISO = request.countryID
+        }
+        if request.isCountryBandBatch {
+            regionID = ""
             countryISO = request.countryID
         }
         Task { await prepareDiscovery(refresh: false) }

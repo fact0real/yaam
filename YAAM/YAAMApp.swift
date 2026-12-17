@@ -40,6 +40,7 @@ struct YAAMApp: App {
                 )
                 .onAppear {
                     appState.loadRecentLogsFromDatabase()
+                    DXCCConfirmationFollowUpScheduler.start(appState: appState)
                     updater.start()
                 }
         }

@@ -98,6 +98,29 @@ nonisolated enum QSOIdentity {
         return false
     }
 
+    /// Matches a minute-rounded copy to a second-precision copy of the same contact.
+    /// This deliberately requires the same UTC minute, compatible mode, and frequency
+    /// within 1 kHz so nearby valid contacts are not collapsed by a broad time window.
+    static func isRoundedMinuteDuplicate(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
+        let lhsKey = callDateBandKey(fields: lhs)
+        guard !lhsKey.isEmpty, lhsKey == callDateBandKey(fields: rhs),
+              areModesCompatible(effectiveMode(lhs), effectiveMode(rhs)),
+              let lhsTime = secondsFromMidnight(lhs),
+              let rhsTime = secondsFromMidnight(rhs),
+              lhsTime / 60 == rhsTime / 60 else {
+            return false
+        }
+
+        let lhsSecond = lhsTime % 60
+        let rhsSecond = rhsTime % 60
+        guard (lhsSecond == 0) != (rhsSecond == 0),
+              let lhsFrequency = frequencyMHz(lhs["FREQ"] ?? ""),
+              let rhsFrequency = frequencyMHz(rhs["FREQ"] ?? "") else {
+            return false
+        }
+        return abs(lhsFrequency - rhsFrequency) <= 0.001
+    }
+
     /// Returns true if two records describe the same underlying QSO, accounting for missing mode or slight timestamp variations.
     static func isSameQSO(lhs: [String: String], rhs: [String: String], timeToleranceSeconds: Int = 0) -> Bool {
         let sdrId1 = lhs["APP_SDR_CONTROL_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -243,6 +266,22 @@ nonisolated enum QSOIdentity {
         }
 
         return frequencyBandRanges.first(where: { $0.0.contains(frequency) })?.1
+    }
+
+    private static func frequencyMHz(_ rawValue: String) -> Double? {
+        let upper = rawValue.uppercased()
+        let numeric = rawValue
+            .replacingOccurrences(of: ",", with: ".")
+            .filter { $0.isNumber || $0 == "." }
+        guard var value = Double(numeric), value > 0 else { return nil }
+        if upper.contains("GHZ") {
+            value *= 1_000
+        } else if upper.contains("KHZ") {
+            value /= 1_000
+        } else if (upper.contains("HZ") && !upper.contains("MHZ")) || value >= 1_000_000 {
+            value /= 1_000_000
+        }
+        return value
     }
 
     private static let frequencyBandRanges: [(ClosedRange<Double>, String)] = [

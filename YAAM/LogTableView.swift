@@ -121,11 +121,12 @@ enum LogRowAction {
 // MARK: - High Performance Spreadsheet Table View Component
 struct LogTableView: View {
     @EnvironmentObject var appState: AppState
-    
+    @AppStorage("logTableTimeDisplayLocal") private var displayLocalTime = false
+
     @State private var editingCellID: UUID? = nil
     @State private var editingHeader: String? = nil
     @State private var editingText: String = ""
-    
+
     @State private var columnWidths: [String: CGFloat] = [:]
     @State private var dragStartWidths: [String: CGFloat] = [:]
     @State private var explicitlyShownColumns: Set<String> = []
@@ -206,26 +207,286 @@ struct LogTableView: View {
         }
     }
 
-    var body: some View {
-        let usesDatabasePaging = canUseDatabasePaging
-        let visibleRecords = usesDatabasePaging
-            ? databasePagedRecords
-            : Array(appState.filteredRecords.prefix(inMemoryDisplayedLimit))
-        let totalVisibleRecordCount = usesDatabasePaging
-            ? max(databasePagedTotalCount, appState.qsoRecords.count)
-            : appState.filteredRecords.count
-        let currentPinned = cachedPinnedHeaders.isEmpty ? pinnedHeaders : cachedPinnedHeaders
-        let currentUnpinned = cachedUnpinnedHeaders.isEmpty ? unpinnedHeaders : cachedUnpinnedHeaders
+    private var quickFilterChips: some View {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        let quickFilterSummary = appState.quickFilterSummary
+                        let todayConfirmedCount = quickFilterSummary.todayConfirmedCount
+                        Button {
+                            appState.filterCriteria.useTodayConfirmed.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(todayConfirmedCount > 0 || appState.filterCriteria.useTodayConfirmed ? .green : .secondary)
+                                Text(verbatim: "Today (\(todayConfirmedCount))")
+                                    .font(.system(size: 9.5, weight: appState.filterCriteria.useTodayConfirmed ? .bold : .medium))
+                                    .foregroundColor(appState.filterCriteria.useTodayConfirmed ? .green : (todayConfirmedCount > 0 ? .primary : .secondary))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(appState.filterCriteria.useTodayConfirmed ? Color.green.opacity(0.22) : (todayConfirmedCount > 0 ? Color.green.opacity(0.08) : Color.clear))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(appState.filterCriteria.useTodayConfirmed ? Color.green : (todayConfirmedCount > 0 ? Color.green.opacity(0.3) : Color.secondary.opacity(0.2)), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .help(appState.filterCriteria.useTodayConfirmed ? "Showing only today's confirmed QSOs. Click to reset." : "Filter log table to show confirmed QSOs from today (\(todayConfirmedCount))")
 
-        ScrollViewReader { scrollProxy in
-            VStack(spacing: 0) {
-            HStack {
-                Button { showNextCredit = true } label: { Label("Next Credit", systemImage: "sparkles") }
-                    .help("Rank unconfirmed contacts by their next country-band, grid and award credit")
-                Text("Find the most valuable confirmation to follow up next").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-            // MARK: - Toolbar & Quick Actions Summary Bar
+                        if todayConfirmedCount > 0 {
+                            let readyUnsent = quickFilterSummary.todayConfirmedReadyUnsentCount
+                            let totalUnsent = quickFilterSummary.todayConfirmedUnsentCount
+
+                            if readyUnsent > 0 || totalUnsent > 0 {
+                                let badgeCount = readyUnsent > 0 ? readyUnsent : totalUnsent
+                                Button {
+                                    appState.showTodayConfirmedQSLSheet = true
+                                } label: {
+                                    HStack(spacing: 3.5) {
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 8.5))
+                                        Text("Send (\(badgeCount))")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.green))
+                                    .foregroundColor(.white)
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .help("Open Today's Confirmed QSL Dispatcher to review, preview, and email QSL card PDFs for \(badgeCount) un-emailed contact(s)")
+                            } else {
+                                Button {
+                                    appState.showTodayConfirmedQSLSheet = true
+                                } label: {
+                                    HStack(spacing: 3.5) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 8.5))
+                                            .foregroundColor(.green)
+                                        Text("QSLs Sent (\(todayConfirmedCount))")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color(NSColor.controlBackgroundColor)))
+                                    .overlay(Capsule().stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .help("All confirmed contacts with email from today have been sent QSL card emails. Click to view dispatch records.")
+                            }
+                        }
+
+                        let newConfirmedCount = quickFilterSummary.newlyConfirmedRecordIDs.count
+                        if newConfirmedCount > 0 {
+                            Button {
+                                appState.filterCriteria.useNewlyConfirmed.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(.pink)
+                                Text("New QSL (\(newConfirmedCount))")
+                                    .font(.system(size: 9.5, weight: appState.filterCriteria.useNewlyConfirmed ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useNewlyConfirmed ? .pink : .primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useNewlyConfirmed ? Color.pink.opacity(0.22) : Color.pink.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useNewlyConfirmed ? Color.pink : Color.pink.opacity(0.3), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useNewlyConfirmed ? "Showing only newly confirmed QSOs. Click to reset." : "Filter log table to show \(newConfirmedCount) newly confirmed QSOs")
+                        }
+
+                        let emailedCount = quickFilterSummary.emailedQSOCount
+                        if emailedCount > 0 {
+                            Button {
+                                appState.filterCriteria.useSentEmail.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "envelope.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundColor(.cyan)
+                                    Text("Email (\(emailedCount))")
+                                        .font(.system(size: 9.5, weight: appState.filterCriteria.useSentEmail ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useSentEmail ? .cyan : .primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useSentEmail ? Color.cyan.opacity(0.22) : Color.cyan.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useSentEmail ? Color.cyan : Color.cyan.opacity(0.3), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useSentEmail ? "Showing only QSOs with sent emails. Click to reset." : "Filter log table to show \(emailedCount) QSOs with sent emails")
+                        }
+
+                        let newBandCount = quickFilterSummary.newBandCount
+                        if newBandCount > 0 {
+                            Button {
+                                appState.filterCriteria.useNewBand.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(.blue)
+                                    Text("Band (\(newBandCount))")
+                                        .font(.system(size: 9.5, weight: appState.filterCriteria.useNewBand ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useNewBand ? .blue : .primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useNewBand ? Color.blue.opacity(0.22) : Color.blue.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useNewBand ? Color.blue : Color.blue.opacity(0.3), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useNewBand ? "Showing only QSOs with NEW BAND tag. Click to reset." : "Filter log table to show \(newBandCount) QSOs with NEW BAND tag")
+                        }
+
+                        let overdueCount = quickFilterSummary.overduePendingCount
+                        if overdueCount > 0 {
+                            Button {
+                                appState.filterCriteria.useOverduePending.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "hourglass.bottomhalf.filled")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(.orange)
+                                    Text(">30d (\(overdueCount))")
+                                        .font(.system(size: 9.5, weight: appState.filterCriteria.useOverduePending ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useOverduePending ? .orange : .primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useOverduePending ? Color.orange.opacity(0.22) : Color.orange.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useOverduePending ? Color.orange : Color.orange.opacity(0.3), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useOverduePending ? "Showing unconfirmed QSOs pending over 30 days. Click to reset." : "Filter log table to show \(overdueCount) overdue unconfirmed QSOs (>30 days)")
+                        }
+
+                        let unconfCount = quickFilterSummary.unconfirmedCount
+                        if unconfCount > 0 && unconfCount < appState.qsoRecords.count {
+                            Button {
+                                appState.filterCriteria.useUnconfirmedOnly.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "circle.dashed")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(appState.filterCriteria.useUnconfirmedOnly ? .primary : .secondary)
+                                    Text("Pending (\(unconfCount))")
+                                        .font(.system(size: 9.5, weight: appState.filterCriteria.useUnconfirmedOnly ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useUnconfirmedOnly ? .primary : .secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useUnconfirmedOnly ? Color.secondary.opacity(0.22) : Color.secondary.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useUnconfirmedOnly ? Color.secondary : Color.secondary.opacity(0.25), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useUnconfirmedOnly ? "Showing all unconfirmed contacts. Click to reset." : "Filter to show \(unconfCount) unconfirmed contacts awaiting QSL")
+                        }
+
+                        let lotwWaitCount = quickFilterSummary.lotwWaitingCount
+                        if lotwWaitCount > 0 {
+                            Button {
+                                appState.filterCriteria.useLotwWaiting.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.up.circle.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(appState.filterCriteria.useLotwWaiting ? Color(red: 0.25, green: 0.95, blue: 0.45) : .green)
+                                    Text("LoTW (\(lotwWaitCount))")
+                                        .font(.system(size: 9.5, weight: appState.filterCriteria.useLotwWaiting ? .bold : .medium))
+                                        .foregroundColor(appState.filterCriteria.useLotwWaiting ? Color(red: 0.25, green: 0.95, blue: 0.45) : .primary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(appState.filterCriteria.useLotwWaiting ? Color.green.opacity(0.22) : Color.green.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(appState.filterCriteria.useLotwWaiting ? Color.green : Color.green.opacity(0.3), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(appState.filterCriteria.useLotwWaiting ? "Showing contacts sent to LoTW awaiting match. Click to reset." : "Filter log table to show \(lotwWaitCount) contacts sent to LoTW awaiting match")
+                        }
+
+                        if appState.isLoading && !appState.qsoRecords.isEmpty {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Syncing...")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(-1)
+    }
+
+    private var logToolbar: some View {
             HStack(spacing: 8) {
                 Menu {
                     if appState.recentLogFiles.isEmpty {
@@ -279,7 +540,7 @@ struct LogTableView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize(horizontal: true, vertical: false)
-                
+
                 Divider().frame(height: 14)
 
                 Menu {
@@ -324,7 +585,7 @@ struct LogTableView: View {
                 OnTheAirPillView()
 
                 Divider().frame(height: 14)
-                
+
                 Menu {
                     Section("Sync & Cloud") {
                         Button {
@@ -421,6 +682,12 @@ struct LogTableView: View {
 
                     Section("Tools & Services") {
                         Button {
+                            showNextCredit = true
+                        } label: {
+                            Label("Next Credit", systemImage: "sparkles")
+                        }
+
+                        Button {
                             appState.forceQRZReLogin()
                         } label: {
                             Label("QRZ Login (2FA / WebKit)", systemImage: "lock.shield.fill")
@@ -471,13 +738,13 @@ struct LogTableView: View {
                         } label: {
                             Label("Enrich QRZ Data (\(appState.selectedRecordIDs.count))", systemImage: "wand.and.stars")
                         }
-                        
+
                         Button {
                             appState.showFilteredBulkEmailSheet = true
                         } label: {
                             Label("Bulk Email Selected (\(appState.selectedRecordIDs.count))...", systemImage: "paperplane.fill")
                         }
-                        
+
                         Button {
                             appState.exportSelectedRecordsAs()
                         } label: {
@@ -518,9 +785,9 @@ struct LogTableView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .help("Batch actions for \(appState.selectedRecordIDs.count) selected QSOs: Batch Email, Export, Enrich, or Delete")
                 }
-                
+
                 Divider().frame(height: 14)
-                
+
                 HStack(spacing: 4) {
                     Menu {
                         Picker("Search Mode", selection: $appState.logSearchMode) {
@@ -580,8 +847,8 @@ struct LogTableView: View {
                 .background(Color(NSColor.textBackgroundColor))
                 .cornerRadius(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.3), lineWidth: 1))
-                .frame(minWidth: 100, idealWidth: 135, maxWidth: 170)
-                
+                .frame(minWidth: 90, idealWidth: 120, maxWidth: 135)
+
                 Divider().frame(height: 14)
 
                 Menu {
@@ -592,7 +859,7 @@ struct LogTableView: View {
                         } else {
                             ForEach(hiddenCandidates, id: \.self) { header in
                                 let title = displayTitle(for: header)
-                                let labelText = (title == header || title.isEmpty) ? header : "\(title) (\(header))"
+                                let labelText = columnVisibilityLabel(title: title, header: header)
                                 Toggle(labelText, isOn: Binding(
                                     get: { explicitlyShownColumns.contains(header) },
                                     set: { isOn in
@@ -636,7 +903,7 @@ struct LogTableView: View {
                 .fixedSize(horizontal: true, vertical: false)
 
                 Divider().frame(height: 14)
-                
+
                 Button(action: { appState.showFilterSheet = true }) {
                     HStack(spacing: 4) {
                         Image(systemName: appState.filterCriteria.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
@@ -648,13 +915,13 @@ struct LogTableView: View {
                 }
                 .buttonStyle(.borderless)
                 .fixedSize(horizontal: true, vertical: false)
-                
+
                 if appState.filterCriteria.isActive {
                     Button(action: { appState.filterCriteria.reset() }) {
                         Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
-                    
+
                     Button(action: { appState.exportFilteredLogAs() }) {
                         HStack(spacing: 4) {
                             Image(systemName: "square.and.arrow.down.fill").foregroundColor(.green)
@@ -675,288 +942,32 @@ struct LogTableView: View {
                     .buttonStyle(.plain)
                     .help("Open Bulk Email Dispatcher for filtered contacts with custom templates")
                 }
-                
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        let todayConfirmedCount = appState.todayConfirmedCount
-                        Button {
-                            appState.filterCriteria.useTodayConfirmed.toggle()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundColor(todayConfirmedCount > 0 || appState.filterCriteria.useTodayConfirmed ? .green : .secondary)
-                                Text("Today Confirmed (\(todayConfirmedCount))")
-                                    .font(.system(size: 11, weight: appState.filterCriteria.useTodayConfirmed ? .bold : .medium))
-                                    .foregroundColor(appState.filterCriteria.useTodayConfirmed ? .green : (todayConfirmedCount > 0 ? .primary : .secondary))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(appState.filterCriteria.useTodayConfirmed ? Color.green.opacity(0.22) : (todayConfirmedCount > 0 ? Color.green.opacity(0.08) : Color.clear))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(appState.filterCriteria.useTodayConfirmed ? Color.green : (todayConfirmedCount > 0 ? Color.green.opacity(0.3) : Color.secondary.opacity(0.2)), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .help(appState.filterCriteria.useTodayConfirmed ? "Showing only today's confirmed QSOs. Click to reset." : "Filter log table to show confirmed QSOs from today (\(todayConfirmedCount))")
 
-                        if todayConfirmedCount > 0 {
-                            let readyUnsent = appState.todayConfirmedReadyUnsentCount
-                            let totalUnsent = appState.todayConfirmedUnsentCount
+                quickFilterChips
 
-                            if readyUnsent > 0 || totalUnsent > 0 {
-                                let badgeCount = readyUnsent > 0 ? readyUnsent : totalUnsent
-                                Button {
-                                    appState.showTodayConfirmedQSLSheet = true
-                                } label: {
-                                    HStack(spacing: 3.5) {
-                                        Image(systemName: "paperplane.fill")
-                                            .font(.system(size: 8.5))
-                                        Text("Send QSLs (\(badgeCount))")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.green))
-                                    .foregroundColor(.white)
-                                }
-                                .buttonStyle(.plain)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .help("Open Today's Confirmed QSL Dispatcher to review, preview, and email QSL card PDFs for \(badgeCount) un-emailed contact(s)")
-                            } else {
-                                Button {
-                                    appState.showTodayConfirmedQSLSheet = true
-                                } label: {
-                                    HStack(spacing: 3.5) {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 8.5))
-                                            .foregroundColor(.green)
-                                        Text("QSLs Sent (\(todayConfirmedCount))")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color(NSColor.controlBackgroundColor)))
-                                    .overlay(Capsule().stroke(Color.secondary.opacity(0.25), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .help("All confirmed contacts with email from today have been sent QSL card emails. Click to view dispatch records.")
-                            }
-                        }
-
-                        let newConfirmedCount = appState.newlyConfirmedCount
-                        if newConfirmedCount > 0 {
-                            Button {
-                                appState.filterCriteria.useNewlyConfirmed.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(.pink)
-                                    Text("New QSL (\(newConfirmedCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useNewlyConfirmed ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useNewlyConfirmed ? .pink : .primary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useNewlyConfirmed ? Color.pink.opacity(0.22) : Color.pink.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useNewlyConfirmed ? Color.pink : Color.pink.opacity(0.3), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useNewlyConfirmed ? "Showing only newly confirmed QSOs. Click to reset." : "Filter log table to show \(newConfirmedCount) newly confirmed QSOs")
-                        }
-
-                        let emailedCount = appState.emailedQSOCount
-                        if emailedCount > 0 {
-                            Button {
-                                appState.filterCriteria.useSentEmail.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "envelope.fill")
-                                        .font(.system(size: 9))
-                                        .foregroundColor(.cyan)
-                                    Text("Emailed (\(emailedCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useSentEmail ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useSentEmail ? .cyan : .primary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useSentEmail ? Color.cyan.opacity(0.22) : Color.cyan.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useSentEmail ? Color.cyan : Color.cyan.opacity(0.3), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useSentEmail ? "Showing only QSOs with sent emails. Click to reset." : "Filter log table to show \(emailedCount) QSOs with sent emails")
-                        }
-
-                        let newBandCount = appState.newBandCount
-                        if newBandCount > 0 {
-                            Button {
-                                appState.filterCriteria.useNewBand.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "antenna.radiowaves.left.and.right")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(.blue)
-                                    Text("New Band (\(newBandCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useNewBand ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useNewBand ? .blue : .primary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useNewBand ? Color.blue.opacity(0.22) : Color.blue.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useNewBand ? Color.blue : Color.blue.opacity(0.3), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useNewBand ? "Showing only QSOs with NEW BAND tag. Click to reset." : "Filter log table to show \(newBandCount) QSOs with NEW BAND tag")
-                        }
-
-                        let overdueCount = appState.overduePendingCount
-                        if overdueCount > 0 {
-                            Button {
-                                appState.filterCriteria.useOverduePending.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "hourglass.bottomhalf.filled")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(.orange)
-                                    Text("Overdue >30d (\(overdueCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useOverduePending ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useOverduePending ? .orange : .primary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useOverduePending ? Color.orange.opacity(0.22) : Color.orange.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useOverduePending ? Color.orange : Color.orange.opacity(0.3), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useOverduePending ? "Showing unconfirmed QSOs pending over 30 days. Click to reset." : "Filter log table to show \(overdueCount) overdue unconfirmed QSOs (>30 days)")
-                        }
-
-                        let unconfCount = appState.unconfirmedCount
-                        if unconfCount > 0 && unconfCount < appState.qsoRecords.count {
-                            Button {
-                                appState.filterCriteria.useUnconfirmedOnly.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "circle.dashed")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(appState.filterCriteria.useUnconfirmedOnly ? .primary : .secondary)
-                                    Text("Pending (\(unconfCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useUnconfirmedOnly ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useUnconfirmedOnly ? .primary : .secondary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useUnconfirmedOnly ? Color.secondary.opacity(0.22) : Color.secondary.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useUnconfirmedOnly ? Color.secondary : Color.secondary.opacity(0.25), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useUnconfirmedOnly ? "Showing all unconfirmed contacts. Click to reset." : "Filter to show \(unconfCount) unconfirmed contacts awaiting QSL")
-                        }
-
-                        let lotwWaitCount = appState.lotwWaitingCount
-                        if lotwWaitCount > 0 {
-                            Button {
-                                appState.filterCriteria.useLotwWaiting.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.up.circle.fill")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(appState.filterCriteria.useLotwWaiting ? Color(red: 0.25, green: 0.95, blue: 0.45) : .green)
-                                    Text("LoTW Wait (\(lotwWaitCount))")
-                                        .font(.system(size: 11, weight: appState.filterCriteria.useLotwWaiting ? .bold : .medium))
-                                        .foregroundColor(appState.filterCriteria.useLotwWaiting ? Color(red: 0.25, green: 0.95, blue: 0.45) : .primary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(appState.filterCriteria.useLotwWaiting ? Color.green.opacity(0.22) : Color.green.opacity(0.08))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(appState.filterCriteria.useLotwWaiting ? Color.green : Color.green.opacity(0.3), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(appState.filterCriteria.useLotwWaiting ? "Showing contacts sent to LoTW awaiting match. Click to reset." : "Filter log table to show \(lotwWaitCount) contacts sent to LoTW awaiting match")
-                        }
-                        
-                        if appState.isLoading && !appState.qsoRecords.isEmpty {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Syncing...")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 6)
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .padding(.vertical, 1)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                
                 Spacer(minLength: 4)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
             .background(Color(NSColor.controlBackgroundColor))
-            
+    }
+
+    var body: some View {
+        let usesDatabasePaging = canUseDatabasePaging
+        let visibleRecords = usesDatabasePaging
+            ? databasePagedRecords
+            : Array(appState.filteredRecords.prefix(inMemoryDisplayedLimit))
+        let totalVisibleRecordCount = usesDatabasePaging
+            ? max(databasePagedTotalCount, appState.qsoRecords.count)
+            : appState.filteredRecords.count
+        let currentPinned = cachedPinnedHeaders.isEmpty ? pinnedHeaders : cachedPinnedHeaders
+        let currentUnpinned = cachedUnpinnedHeaders.isEmpty ? unpinnedHeaders : cachedUnpinnedHeaders
+
+        ScrollViewReader { scrollProxy in
+            VStack(spacing: 0) {
+            // MARK: - Toolbar & Quick Actions Summary Bar
+            logToolbar
+
             Divider()
 
             if appState.filterCriteria.useTodayConfirmed {
@@ -984,7 +995,7 @@ struct LogTableView: View {
                     Text("Use File > Import Log File or select a recent file from Database.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
-                    
+
                     Button {
                         appState.importLogDialog()
                     } label: {
@@ -995,11 +1006,15 @@ struct LogTableView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(NSColor.textBackgroundColor))
             } else {
-                ZStack(alignment: .bottomTrailing) {
+                ZStack(alignment: .topLeading) {
                     LogTableScrollViewport(
                         columnWidths: currentUnpinned.map { columnWidths[$0] ?? defaultColumnWidth(for: $0) },
-                        pinnedWidth: utilityColumnWidth + currentPinned.reduce(0) { $0 + (columnWidths[$1] ?? defaultColumnWidth(for: $1)) }
+                        pinnedWidth: utilityColumnWidth + currentPinned.reduce(0) { $0 + (columnWidths[$1] ?? defaultColumnWidth(for: $1)) },
+                        fitColumnsToWidth: true
                     ) { columnWindow in
+                        let effectiveColumnWidths = Dictionary(uniqueKeysWithValues: (currentPinned + currentUnpinned).map {
+                            ($0, (columnWidths[$0] ?? defaultColumnWidth(for: $0)) * columnWindow.scale)
+                        })
                         ZStack(alignment: .topLeading) {
                             ScrollViewAccessor { self.tableScrollView = $0 }
                                 .frame(width: 0, height: 0)
@@ -1023,39 +1038,41 @@ struct LogTableView: View {
                                             .frame(width: 1, height: 1)
                                             .id("logTableTopAnchor")
 
-                                        let newlyConfirmedIDs = appState.allNewlyConfirmedRecordIDs
-                                        let todayConfirmedIDs = appState.todayConfirmedRecordIDs
-                                        let opportunityIndex = appState.confirmationOpportunityIndex
+                                        if appState.isFilteringLogRecords && !usesDatabasePaging {
+                                            HStack(spacing: 8) {
+                                                ProgressView().controlSize(.small)
+                                                Text("Filtering log…")
+                                                    .font(.callout)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 24)
+                                        }
+
+                                        let quickFilterSummary = appState.quickFilterSummary
+                                        let newlyConfirmedIDs = quickFilterSummary.newlyConfirmedRecordIDs
+                                        let todayConfirmedIDs = quickFilterSummary.todayConfirmedRecordIDs
+                                        let opportunityIndex = quickFilterSummary.confirmationOpportunityIndex
                                         let trackedRivalsSet = Set(appState.trackedRankCallsigns.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() })
                                         let hasBatch = !appState.selectedRecordIDs.isEmpty
                                         let batchCount = appState.selectedRecordIDs.count
 
                                         ForEach(visibleRecords) { record in
-                                            let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                                            LogRowView(
+                                            logRow(
                                                 record: record,
-                                                isSelected: appState.selectedRecordIDs.contains(record.id),
-                                                isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
-                                                isTodayConfirmed: todayConfirmedIDs.contains(record.id),
-                                                ordinal: appState.filteredChronologicalOrdinal(for: record.id),
-                                                sentEmail: appState.emailHistoryByCallsign[cleanCall],
-                                                opportunity: opportunityIndex.opportunity(for: record.id),
-                                                isEditingThisRow: editingCellID == record.id,
-                                                editingHeader: editingCellID == record.id ? editingHeader : nil,
-                                                editingText: $editingText,
-                                                isTrackedRival: trackedRivalsSet.contains(cleanCall),
-                                                hasBatchSelection: hasBatch,
-                                                batchSelectionCount: batchCount,
+                                                visibleRecords: visibleRecords,
+                                                usesDatabasePaging: usesDatabasePaging,
+                                                newlyConfirmedIDs: newlyConfirmedIDs,
+                                                todayConfirmedIDs: todayConfirmedIDs,
+                                                opportunityIndex: opportunityIndex,
+                                                trackedRivalsSet: trackedRivalsSet,
+                                                hasBatch: hasBatch,
+                                                batchCount: batchCount,
                                                 pinnedHeaders: currentPinned,
                                                 unpinnedHeaders: currentUnpinned,
                                                 columnWindow: columnWindow,
-                                                columnWidths: columnWidths,
-                                                utilityColumnWidth: utilityColumnWidth,
-                                                onAction: { action in
-                                                    handleRowAction(action, record: record)
-                                                }
+                                                columnWidths: effectiveColumnWidths
                                             )
-                                            .equatable()
                                         }
 
                                         if isLoadingDatabasePage && visibleRecords.isEmpty {
@@ -1080,36 +1097,19 @@ struct LogTableView: View {
                                             }
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 18)
-                                        } else if visibleRecords.count < totalVisibleRecordCount && !(isLoadingDatabasePage && visibleRecords.isEmpty) {
-                                            VStack(spacing: 6) {
-                                                Text("Showing \(visibleRecords.count.formatted()) of \(totalVisibleRecordCount.formatted()) QSOs")
-                                                    .font(.caption.monospacedDigit())
+                                        } else if isLoadingDatabasePage && !visibleRecords.isEmpty {
+                                            HStack(spacing: 7) {
+                                                ProgressView().controlSize(.small)
+                                                Text("\(visibleRecords.count.formatted()) / \(totalVisibleRecordCount.formatted())")
+                                                    .font(.caption2.monospacedDigit())
                                                     .foregroundStyle(.secondary)
-                                                Button {
-                                                    if usesDatabasePaging {
-                                                        Task { await loadNextDatabasePage(reset: false) }
-                                                    } else {
-                                                        inMemoryDisplayedLimit += LogTableLayout.pageSize
-                                                    }
-                                                } label: {
-                                                    HStack(spacing: 7) {
-                                                        if isLoadingDatabasePage {
-                                                            ProgressView().controlSize(.small)
-                                                        } else {
-                                                            Image(systemName: "arrow.down.circle")
-                                                        }
-                                                        Text(usesDatabasePaging ? "Load next 100 QSOs" : "Show next 100 QSOs")
-                                                    }
-                                                    .frame(maxWidth: .infinity)
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .disabled(isLoadingDatabasePage)
                                             }
                                             .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 16)
+                                            .padding(.vertical, 6)
                                         }
                                     } header: {
-                                        headerRowView(pinnedHeaders: currentPinned, unpinnedHeaders: currentUnpinned)
+                                        headerRowView(pinnedHeaders: currentPinned, unpinnedHeaders: currentUnpinned,
+                                                      columnScale: columnWindow.scale)
                                             .background(Color(NSColor.textBackgroundColor))
                                     }
                                 }
@@ -1138,74 +1138,31 @@ struct LogTableView: View {
                                 )
                             )
                             .zIndex(100)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            
+
             Divider()
-            
+
             HStack(spacing: 12) {
                 Text(appState.loadedFileName.isEmpty ? "Ready" : "File: \(appState.loadedFileName)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
-                
-                if appState.isDailyRankBackfillRunning {
-                    HStack(spacing: 6) {
-                        ProgressView(
-                            value: Double(appState.dailyRankBackfillCompleted),
-                            total: Double(max(1, appState.dailyRankBackfillTotal))
-                        )
-                        .frame(width: 70)
-                        
-                        Text(appState.dailyRankBackfillStatus)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        
-                        Button {
-                            appState.stopEnrichment()
-                        } label: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "stop.circle.fill")
-                                    .foregroundColor(.red)
-                                Text("Stop")
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.red)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .help("Stop QRZ rank lookup and save current progress")
-                    }
-                } else if appState.isLoading || appState.isSyncingAPI || (appState.isEnriching && !appState.isDailyRankBackfillRunning) {
-                    HStack(spacing: 4) {
-                        ProgressView()
-                            .scaleEffect(0.55)
-                            .frame(width: 12, height: 12)
-                        if !appState.dailyRankBackfillStatus.isEmpty {
-                            Text(appState.dailyRankBackfillStatus)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                } else if !appState.dailyRankBackfillStatus.isEmpty {
-                    Text(appState.dailyRankBackfillStatus)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                
+
+                DailyRankBackfillStatusBar()
+
                 Spacer()
-                
+
                 if !appState.selectedRecordIDs.isEmpty {
                     Text("Selected: \(appState.selectedRecordIDs.count)")
                         .font(.system(.caption, design: .monospaced))
                         .bold()
                         .foregroundColor(.blue)
                 }
-                
+
                 HStack(spacing: 3) {
                     Image(systemName: "globe")
                         .font(.system(size: 10))
@@ -1214,7 +1171,7 @@ struct LogTableView: View {
                         .font(.caption.monospacedDigit().bold())
                         .foregroundStyle(.secondary)
                 }
-                
+
                 if appState.filterCriteria.isActive || !appState.searchText.isEmpty {
                     Text("Showing \(visibleRecords.count.formatted()) of \(totalVisibleRecordCount.formatted()) filtered / \(appState.qsoRecords.count.formatted()) QSOs")
                         .font(.caption.monospacedDigit().bold())
@@ -1254,6 +1211,7 @@ struct LogTableView: View {
             .padding(.vertical, 6)
             .background(Color(NSColor.windowBackgroundColor))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .confirmationDialog(
             "Rebuild the complete confirmation history?",
             isPresented: $showFullConfirmationSyncPrompt,
@@ -1366,6 +1324,71 @@ struct LogTableView: View {
         }
     }
 
+    private func logRow(
+        record: QSORecordModel,
+        visibleRecords: [QSORecordModel],
+        usesDatabasePaging: Bool,
+        newlyConfirmedIDs: Set<UUID>,
+        todayConfirmedIDs: Set<UUID>,
+        opportunityIndex: ConfirmationOpportunityIndex,
+        trackedRivalsSet: Set<String>,
+        hasBatch: Bool,
+        batchCount: Int,
+        pinnedHeaders: [String],
+        unpinnedHeaders: [String],
+        columnWindow: LogTableColumnWindow,
+        columnWidths: [String: CGFloat]
+    ) -> some View {
+        let cleanCall = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return LogRowView(
+            record: record,
+            isSelected: appState.selectedRecordIDs.contains(record.id),
+            isNewlyConfirmed: newlyConfirmedIDs.contains(record.id),
+            isTodayConfirmed: todayConfirmedIDs.contains(record.id),
+            ordinal: appState.filteredChronologicalOrdinal(for: record.id),
+            sentEmail: appState.emailHistoryByCallsign[cleanCall],
+            opportunity: opportunityIndex.opportunity(for: record.id),
+            isEditingThisRow: editingCellID == record.id,
+            editingHeader: editingCellID == record.id ? editingHeader : nil,
+            editingText: $editingText,
+            isTrackedRival: trackedRivalsSet.contains(cleanCall),
+            hasBatchSelection: hasBatch,
+            batchSelectionCount: batchCount,
+            pinnedHeaders: pinnedHeaders,
+            unpinnedHeaders: unpinnedHeaders,
+            columnWindow: columnWindow,
+            columnWidths: columnWidths,
+            utilityColumnWidth: utilityColumnWidth * columnWindow.scale,
+            onAction: { action in handleRowAction(action, record: record) }
+        )
+        .equatable()
+        .onAppear {
+            loadMoreWhenLastRowAppears(
+                recordID: record.id,
+                visibleRecords: visibleRecords,
+                usesDatabasePaging: usesDatabasePaging
+            )
+        }
+    }
+
+    private func loadMoreWhenLastRowAppears(
+        recordID: UUID,
+        visibleRecords: [QSORecordModel],
+        usesDatabasePaging: Bool
+    ) {
+        guard visibleRecords.last?.id == recordID else { return }
+        if usesDatabasePaging {
+            guard !isLoadingDatabasePage,
+                  databasePagedRecords.count < databasePagedTotalCount else { return }
+            Task { await loadNextDatabasePage(reset: false) }
+        } else if inMemoryDisplayedLimit < appState.filteredRecords.count {
+            inMemoryDisplayedLimit = min(
+                appState.filteredRecords.count,
+                inMemoryDisplayedLimit + LogTableLayout.pageSize
+            )
+        }
+    }
+
     @MainActor
     private func loadNextDatabasePage(reset: Bool) async {
         guard canUseDatabasePaging,
@@ -1449,7 +1472,7 @@ struct LogTableView: View {
                 Image(systemName: "calendar.badge.checkmark")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.green)
-                
+
                 Text("Today's Confirmed QSOs")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.primary)
@@ -1537,14 +1560,14 @@ struct LogTableView: View {
         )
     }
 
-    private func headerRowView(pinnedHeaders: [String], unpinnedHeaders: [String]) -> some View {
+    private func headerRowView(pinnedHeaders: [String], unpinnedHeaders: [String], columnScale: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 // Pinned Left Headers (Utility + Date + Time + Call + QSL)
                 HStack(spacing: 0) {
-                    utilityHeaderCell
+                    utilityHeaderCell(columnScale: columnScale)
                     ForEach(pinnedHeaders, id: \.self) { header in
-                        headerCell(for: header)
+                        headerCell(for: header, columnScale: columnScale)
                     }
                 }
                 .background(Color(white: 0.12))
@@ -1555,12 +1578,12 @@ struct LogTableView: View {
                 // Scrollable Trailing Headers
                 HStack(spacing: 0) {
                     ForEach(unpinnedHeaders, id: \.self) { header in
-                        headerCell(for: header)
+                        headerCell(for: header, columnScale: columnScale)
                     }
                 }
                 .zIndex(1)
             }
-            
+
             // Header bottom accent line (1.5px subtle blue separator)
             Rectangle()
                 .fill(Color.accentColor.opacity(0.75))
@@ -1568,7 +1591,7 @@ struct LogTableView: View {
         }
     }
 
-    private var utilityHeaderCell: some View {
+    private func utilityHeaderCell(columnScale: CGFloat) -> some View {
         ZStack {
             Color(white: 0.12)
             if appState.filterCriteria.isActive {
@@ -1577,19 +1600,23 @@ struct LogTableView: View {
                     .foregroundStyle(Color(white: 0.88))
             }
         }
-        .frame(width: utilityColumnWidth, height: 28)
+        .frame(width: utilityColumnWidth * columnScale, height: 28)
         .border(Color(white: 0.22).opacity(0.6), width: 0.5)
         .help(appState.filterCriteria.isActive ? "Temporary chronological number after filtering, newest QSO first" : "QSO actions")
     }
 
-    private func headerCell(for header: String) -> some View {
-        let w = columnWidths[header] ?? defaultColumnWidth(for: header)
+    private func headerCell(for header: String, columnScale: CGFloat) -> some View {
+        let w = (columnWidths[header] ?? defaultColumnWidth(for: header)) * columnScale
         let isDerived = ConfirmationCreditColumn.isDerived(header)
         let canSort = !isDerived || header == "AGING" || header == "APP_VIEW_AGING"
         let isSorted = canSort && appState.sortHeader == header
-        let meta = headerMeta(for: header)
+        let isTimeHeader = header == "TIME_ON" || header == "TIME"
+        let baseMeta = headerMeta(for: header)
+        let meta = isTimeHeader
+            ? LogTableHeaderMeta(title: "Time \(displayLocalTime ? "Local" : "UTC")", icon: baseMeta.icon)
+            : baseMeta
         let isRankHeader = header.hasPrefix("RANK_")
-        
+
         return HeaderCellView(
             header: header,
             width: w,
@@ -1598,9 +1625,11 @@ struct LogTableView: View {
             sortAscending: appState.sortAscending,
             meta: meta,
             alignment: tableAlignment(for: header),
-            helpText: headerHelp(for: header),
+            helpText: isTimeHeader ? "Click to switch QSO time between UTC and local time. Stored log times remain UTC." : headerHelp(for: header),
             onSort: {
-                if canSort {
+                if isTimeHeader {
+                    displayLocalTime.toggle()
+                } else if canSort {
                     appState.toggleSort(for: header)
                 }
             },
@@ -1862,6 +1891,11 @@ struct LogTableView: View {
         headerMeta(for: header).title
     }
 
+    private func columnVisibilityLabel(title: String, header: String) -> String {
+        guard title != header, !title.isEmpty else { return header }
+        return title + " (" + header + ")"
+    }
+
     private var hiddenColumnCount: Int {
         appState.tableHeaders.filter { isHiddenByDefault($0) && !explicitlyShownColumns.contains($0) }.count
     }
@@ -1978,6 +2012,7 @@ fileprivate enum LogTableDateHelpers {
 
 // MARK: - Equatable High-Performance Log Row View
 fileprivate struct LogRowView: View, Equatable {
+    @AppStorage("logTableTimeDisplayLocal") private var displayLocalTime = false
     let record: QSORecordModel
     let isSelected: Bool
     let isNewlyConfirmed: Bool
@@ -2003,6 +2038,7 @@ fileprivate struct LogRowView: View, Equatable {
 
     static func == (lhs: LogRowView, rhs: LogRowView) -> Bool {
         lhs.record == rhs.record &&
+        lhs.displayLocalTime == rhs.displayLocalTime &&
         lhs.isSelected == rhs.isSelected &&
         lhs.isNewlyConfirmed == rhs.isNewlyConfirmed &&
         lhs.isTodayConfirmed == rhs.isTodayConfirmed &&
@@ -2036,7 +2072,7 @@ fileprivate struct LogRowView: View, Equatable {
                 record["APP_YAAM_QRZ_CONFIRMED"] == "Y" ||
                 record["APP_QRZLOG_STATUS"].uppercased() == "C"
             let isCard = ["Y", "V", "C"].contains(record["QSL_RCVD"].uppercased())
-            
+
             if isLotw {
                 return Color(red: 0.2, green: 0.85, blue: 0.35)
             } else if isEqsl {
@@ -2069,7 +2105,7 @@ fileprivate struct LogRowView: View, Equatable {
 
     var body: some View {
         let call = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        
+
         HStack(spacing: 0) {
             // Pinned Left Cells (Utility + Date + Time + Call + QSL)
             HStack(spacing: 0) {
@@ -2131,7 +2167,7 @@ fileprivate struct LogRowView: View, Equatable {
             Rectangle()
                 .fill(accentBarColor)
                 .frame(width: 3)
-            
+
             HStack(spacing: 5) {
                 if let ordinal {
                     Text(ordinal.formatted())
@@ -2175,7 +2211,7 @@ fileprivate struct LogRowView: View, Equatable {
         let w = columnWidths[header] ?? LogTableLayout.defaultColumnWidth(for: header)
         let val = header == "COUNTRY" ? LogDXCCEntity.countryLabel(record.fields) : record[header]
         let isDerived = ConfirmationCreditColumn.isDerived(header)
-        
+
         let cellBase = ZStack {
             if header == "AGING" || header == "APP_VIEW_AGING" {
                 AgingCellView(record: record)
@@ -2201,7 +2237,7 @@ fileprivate struct LogRowView: View, Equatable {
                         Text(countryToFlag(val))
                             .font(.system(size: 10))
                     }
-                    
+
                     if header == "CALL" {
                         HStack(spacing: 4) {
                             Button {
@@ -2214,7 +2250,7 @@ fileprivate struct LogRowView: View, Equatable {
                             }
                             .buttonStyle(.plain)
                             .help("Click to inspect callsign \(val) (bearing, distance, country, station stats)")
-                            
+
                             if isNewlyConfirmed {
                                 HStack(spacing: 2) {
                                     Image(systemName: "sparkles")
@@ -2294,14 +2330,15 @@ fileprivate struct LogRowView: View, Equatable {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     else if header == "QSO_DATE" {
-                        Text(formatDate(val))
+                        Text(columnWindow.scale < 0.72 ? compactTableDate(val) : formatDate(val))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.primary)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                     else if header == "TIME_ON" || header == "TIME" || header == "TIME_OFF" {
-                        Text(formatTime(val))
+                        let timeDate = header == "TIME_OFF" ? (record["QSO_DATE_OFF"].isEmpty ? record["QSO_DATE"] : record["QSO_DATE_OFF"]) : record["QSO_DATE"]
+                        Text(formatQSOTime(val, date: timeDate, useLocalTime: displayLocalTime))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.primary)
                             .lineLimit(1)
@@ -2459,7 +2496,7 @@ fileprivate struct LogRowView: View, Equatable {
         Button(isSelected ? "Deselect QSO" : "Select QSO") {
             onAction(.toggleSelection)
         }
-        
+
         let emailVal = record["EMAIL"].trimmingCharacters(in: .whitespacesAndNewlines)
         if !emailVal.isEmpty {
             Button {
@@ -2476,14 +2513,14 @@ fileprivate struct LogRowView: View, Equatable {
                 }
             }
         }
-        
+
         if !call.isEmpty {
             Button {
                 onAction(.inspectCallsign)
             } label: {
                 Label("Inspect Callsign '\(call)'...", systemImage: "info.circle")
             }
-            
+
             Button("Enrich QRZ Name & Email for '\(call)'") {
                 onAction(.enrichCallsign)
             }
@@ -2504,7 +2541,7 @@ fileprivate struct LogRowView: View, Equatable {
                 Label("Inspect Grid Locator '\(gridVal.uppercased())' (World Map)...", systemImage: "map.fill")
             }
         }
-        
+
         if hasBatchSelection {
             Divider()
             Button("🪄 Enrich Selected (\(batchSelectionCount) Rows)") {
@@ -2597,9 +2634,9 @@ fileprivate struct LogRowView: View, Equatable {
                 }
             }
         }
-        
+
         Divider()
-        
+
         Button("Delete QSO") {
             onAction(.delete)
         }
@@ -2631,6 +2668,41 @@ fileprivate func formatTime(_ rawTime: String) -> String {
         return "\(h):\(m)"
     }
     return rawTime
+}
+
+fileprivate func compactTableDate(_ rawDate: String) -> String {
+    let formatted = formatDate(rawDate)
+    guard formatted.count == 10, formatted.allSatisfy({ $0.isNumber || $0 == "-" }) else { return formatted }
+    return String(formatted.suffix(8))
+}
+
+fileprivate func formatQSOTime(_ rawTime: String, date rawDate: String, useLocalTime: Bool) -> String {
+    guard useLocalTime else { return formatTime(rawTime) }
+    let date = rawDate.filter(\.isNumber)
+    let time = rawTime.filter(\.isNumber)
+    guard date.count == 8, time.count == 4 || time.count == 6 else { return formatTime(rawTime) }
+    let dateDigits = Array(date).compactMap(\.wholeNumberValue)
+    let timeDigits = Array(time).compactMap(\.wholeNumberValue)
+    guard dateDigits.count == 8, timeDigits.count == time.count else { return formatTime(rawTime) }
+
+    var utcCalendar = Calendar(identifier: .gregorian)
+    utcCalendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+    var components = DateComponents()
+    components.year = dateDigits[0] * 1000 + dateDigits[1] * 100 + dateDigits[2] * 10 + dateDigits[3]
+    components.month = dateDigits[4] * 10 + dateDigits[5]
+    components.day = dateDigits[6] * 10 + dateDigits[7]
+    components.hour = timeDigits[0] * 10 + timeDigits[1]
+    components.minute = timeDigits[2] * 10 + timeDigits[3]
+    components.second = timeDigits.count == 6 ? timeDigits[4] * 10 + timeDigits[5] : 0
+    guard let utcDate = utcCalendar.date(from: components) else { return formatTime(rawTime) }
+
+    var localCalendar = Calendar(identifier: .gregorian)
+    localCalendar.timeZone = .current
+    let local = localCalendar.dateComponents([.hour, .minute, .second], from: utcDate)
+    if timeDigits.count == 4 {
+        return String(format: "%02d:%02d", local.hour ?? 0, local.minute ?? 0)
+    }
+    return String(format: "%02d:%02d:%02d", local.hour ?? 0, local.minute ?? 0, local.second ?? 0)
 }
 
 @ViewBuilder
@@ -2670,7 +2742,7 @@ fileprivate enum QSLChannelState {
     case sent
     case rejected
     case none
-    
+
     var color: Color {
         switch self {
         case .confirmed: return Color(red: 0.25, green: 0.95, blue: 0.45) // Neon green
@@ -2679,7 +2751,7 @@ fileprivate enum QSLChannelState {
         case .none: return Color(red: 0.65, green: 0.65, blue: 0.68) // High-contrast silver/gray #A0A0A5
         }
     }
-    
+
     var bgOpacity: Double {
         switch self {
         case .confirmed: return 0.22
@@ -2805,7 +2877,7 @@ fileprivate func qslMultiStatusGrid(for record: QSORecordModel) -> some View {
         sent: record["QSL_SENT"],
         extraConfirmed: isCardConf
     )
-    
+
     HStack(spacing: 3) {
         qslBadge(label: "L", state: lotwStatus)
         qslBadge(label: "e", state: eqslStatus)
@@ -2905,6 +2977,60 @@ fileprivate func confirmationCreditBadge(
 }
 
 // MARK: - Sent Email Detail Context & Popover Card
+private struct DailyRankBackfillStatusBar: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject private var progress = QRZRankBackfillProgress.shared
+
+    var body: some View {
+        if appState.isDailyRankBackfillRunning {
+            HStack(spacing: 6) {
+                ProgressView(
+                    value: Double(progress.completed),
+                    total: Double(max(1, progress.total))
+                )
+                .frame(width: 70)
+
+                Text(progress.status)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Button {
+                    appState.stopEnrichment()
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "stop.circle.fill")
+                            .foregroundColor(.red)
+                        Text("Stop")
+                            .font(.caption2.bold())
+                            .foregroundColor(.red)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Stop QRZ rank lookup and save current progress")
+            }
+        } else if appState.isLoading || appState.isSyncingAPI || appState.isEnriching {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .scaleEffect(0.55)
+                    .frame(width: 12, height: 12)
+                if !progress.status.isEmpty {
+                    Text(progress.status)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        } else if !progress.status.isEmpty {
+            Text(progress.status)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
 struct SentEmailDetailContext: Identifiable {
     let id = UUID()
     let record: QSORecordModel
@@ -2924,7 +3050,7 @@ struct SentEmailDetailCard: View {
                 Image(systemName: "envelope.badge.fill")
                     .font(.system(size: 16))
                     .foregroundColor(.cyan)
-                
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sent Email to \(entry.callsign)")
                         .font(.headline)
@@ -2932,9 +3058,9 @@ struct SentEmailDetailCard: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-                
+
                 Spacer(minLength: 12)
-                
+
                 let isSent = entry.status.localizedCaseInsensitiveContains("Sent")
                 HStack(spacing: 4) {
                     Image(systemName: isSent ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -2949,9 +3075,9 @@ struct SentEmailDetailCard: View {
                         .fill(isSent ? Color.green.opacity(0.15) : Color.red.opacity(0.15))
                 )
             }
-            
+
             Divider()
-            
+
             // Detail rows
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top) {
@@ -3009,9 +3135,9 @@ struct SentEmailDetailCard: View {
                         .foregroundColor(.secondary)
                 }
             }
-            
+
             Divider()
-            
+
             // Actions
             HStack {
                 Button(action: onComposeFollowUp) {
@@ -3021,9 +3147,9 @@ struct SentEmailDetailCard: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.blue)
-                
+
                 Spacer()
-                
+
                 Button("Done") {
                     dismiss()
                 }
@@ -3510,7 +3636,7 @@ struct MiniGridWorldMapView: View {
                     let pt = toFlatScreen(lat: target.latitude, lon: target.longitude)
                     let pulseRadius = 5.0 + (phase * 15.0)
                     let pulseOpacity = max(0.0, 0.85 * (1.0 - phase))
-                    
+
                     // Animated outer radar pulse ring
                     context.stroke(
                         Path(ellipseIn: CGRect(x: pt.x - pulseRadius, y: pt.y - pulseRadius, width: pulseRadius * 2, height: pulseRadius * 2)),
@@ -3842,13 +3968,13 @@ struct HeaderCellView: View {
                     .font(.system(size: 10.5, weight: isSorted ? .bold : .semibold))
                     .foregroundColor(isSorted ? .white : Color(white: 0.88))
                     .lineLimit(1)
-                
+
                 if isSorted {
                     Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
                         .font(.system(size: 8.5, weight: .bold))
                         .foregroundColor(.yellow)
                 }
-                
+
                 if !isDerived && isHovered {
                     Button(action: onDelete) {
                         Image(systemName: "xmark")
@@ -3865,7 +3991,7 @@ struct HeaderCellView: View {
             .onTapGesture {
                 onSort()
             }
-            
+
             Rectangle()
                 .fill(Color(white: 0.22).opacity(0.6))
                 .frame(width: 6, height: 28)
@@ -4330,7 +4456,7 @@ struct RankLegendCardView: View {
                 }
                 .buttonStyle(.plain)
             }
-            
+
             Divider()
 
             VStack(alignment: .leading, spacing: 12) {

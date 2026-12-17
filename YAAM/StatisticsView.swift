@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 enum CountryBandCoverageScope: String, CaseIterable, Identifiable {
     case worked = "Worked"
@@ -133,6 +134,8 @@ struct StatisticsView: View {
     @State private var countryBandSearchText = ""
     @State private var countryBandCoverageScope: CountryBandCoverageScope = .all
     @State private var countryBandContinent: CountryBandContinent = .all
+    @State private var selectedCountryBandSKEDBands: Set<String> = []
+    @State private var showCountryBandSKEDBandPicker = false
     @State private var snapshot = StatisticsSnapshot.empty
     @State private var snapshotGeneration = 0
     @State private var isRefreshingSnapshot = false
@@ -141,7 +144,11 @@ struct StatisticsView: View {
     @State private var emailLookupRecordID: UUID?
     @State private var selectedCountryBandDetails: StatisticsCountryBandDetailSelection?
     @State private var confirmationReviewRecord: QSORecordModel?
+    @State private var dxccEmailBatch: DXCCBulkEmailBatch?
+    @State private var dxccEmailRecipients: [DXCCBulkEmailRecipient] = []
+    @State private var dxccRecipientsWorker = LatestSnapshotWorker<Int, [QSORecordModel], [DXCCBulkEmailRecipient]>(debounce: .milliseconds(30))
     @ObservedObject private var competitorStore = CompetitorTrackingStore.shared
+    @ObservedObject private var qrzEmailBackfillProgress = QRZEmailBackfillProgress.shared
 
     private var currentSnapshot: StatisticsSnapshot {
         if snapshot.totalQSOCount > 0 {
@@ -161,8 +168,8 @@ struct StatisticsView: View {
         if appState.isBulkQRZEnriching, !appState.bulkQRZCurrentCallsign.isEmpty {
             return appState.bulkQRZCurrentCallsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         }
-        if !appState.qrzEmailBackfillCurrentCallsign.isEmpty {
-            return appState.qrzEmailBackfillCurrentCallsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !qrzEmailBackfillProgress.currentCallsign.isEmpty {
+            return qrzEmailBackfillProgress.currentCallsign.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         }
         return nil
     }
@@ -177,6 +184,40 @@ struct StatisticsView: View {
         }
 
         return currentSnapshot.unconfirmedBandCountryStatistics.filter { $0.band == selectedUnconfirmedBand }
+    }
+
+    private var dxccEmailAddressCount: Int {
+        dxccEmailRecipients.filter { QRZIncomingBulkMail.isUsableEmail($0.email) }.count
+    }
+
+    private var countryBandSKEDCountryBands: [String: Set<String>] {
+        var result: [String: Set<String>] = [:]
+        for coverage in currentSnapshot.countryBandCoverage where coverage.isConfirmed {
+            guard countryBandContinent == .all || continentCode(for: coverage.country) == countryBandContinent.rawValue,
+                  countryBandSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || coverage.country.localizedCaseInsensitiveContains(countryBandSearchText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let dxcc = DXCCEntityCatalog.entity(named: coverage.country),
+                  let entity = SKEDEntityCatalog.entities.first(where: { $0.code == dxcc.code }) else { continue }
+            let bands = Set(coverage.bands.filter {
+                selectedCountryBandSKEDBands.contains($0.band) && $0.state != .confirmed
+            }.map(\.band))
+            if !bands.isEmpty { result[entity.id] = bands }
+        }
+        return result
+    }
+
+    private var dxccRecipientRequestKey: String {
+        "\(selectedTab)|\(appState.qsoRecordsRevision)"
+    }
+
+    private func refreshDXCCEmailRecipients() async {
+        guard selectedTab == 3 else { return }
+        let revision = appState.qsoRecordsRevision
+        let result = await dxccRecipientsWorker.value(for: revision, input: appState.qsoRecords) { records in
+            makeUnconfirmedDXCCRecipients(records: records)
+        }
+        guard !Task.isCancelled, revision == appState.qsoRecordsRevision, selectedTab == 3 else { return }
+        dxccEmailRecipients = result?.value ?? []
     }
 
     private var progressSummary: ConfirmedProgressSummary {
@@ -206,7 +247,7 @@ struct StatisticsView: View {
         let stats = currentSnapshot
 
         return Group {
-            if selectedTab == 4 || selectedTab == 6 || selectedTab == 8 {
+            if selectedTab == 3 || selectedTab == 4 || selectedTab == 6 || selectedTab == 8 {
                 statisticsContent(stats: stats)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -245,6 +286,10 @@ struct StatisticsView: View {
             TargetedConfirmationReviewSheet(record: record)
                 .environmentObject(appState)
         }
+        .sheet(item: $dxccEmailBatch) { batch in
+            DXCCBulkEmailView(profileID: batch.profileID, recipients: batch.recipients)
+                .environmentObject(appState)
+        }
         .onAppear {
             appState.refreshOwnerQRZRankIfNeeded()
             if let cached = appState.cachedStatisticsSnapshot, cached.totalQSOCount > 0 {
@@ -261,6 +306,9 @@ struct StatisticsView: View {
         }
         .onChange(of: appState.qsoRecordsRevision) { _, _ in
             if appState.qsoRecords.isEmpty { snapshot = .empty }
+        }
+        .task(id: dxccRecipientRequestKey) {
+            await refreshDXCCEmailRecipients()
         }
     }
 
@@ -657,11 +705,26 @@ struct StatisticsView: View {
                         }
                         .frame(width: 170)
 
-                        Spacer()
+                        Button {
+                            let recipients = dxccEmailRecipients
+                            guard !recipients.isEmpty else { return }
+                            dxccEmailBatch = DXCCBulkEmailBatch(
+                                profileID: appState.activeStationProfileID,
+                                recipients: recipients
+                            )
+                        } label: {
+                            Label("Email operators for new DXCC (\(dxccEmailRecipients.count))", systemImage: "envelope.stack.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(dxccEmailRecipients.isEmpty)
+                        .help("\(dxccEmailRecipients.count) unique operators with eligible QSOs; \(dxccEmailAddressCount) have a valid saved email. Cards below are country-band summaries, so several cards can share one operator.")
+
+                        Spacer(minLength: 0)
                     }
 
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
+                        LazyVStack(alignment: .leading, spacing: 10) {
                             if visibleUnconfirmedBandCountryStatistics.isEmpty {
                                 VStack(spacing: 10) {
                                     Image(systemName: "checkmark.seal.fill")
@@ -763,11 +826,13 @@ struct StatisticsView: View {
             } else if selectedTab == 6 {
                 LocalActivityMatrixView(
                     records: appState.qsoRecords,
+                    revision: appState.qsoRecordsRevision,
                     onShowInLog: showRecordInLog
                 )
             } else if selectedTab == 7 {
                 VisualAnalyticsView(
                     records: appState.qsoRecords,
+                    revision: appState.qsoRecordsRevision,
                     onShowInLog: showRecordInLog
                 )
             } else {
@@ -780,12 +845,12 @@ struct StatisticsView: View {
             
             }
             .frame(
-                minHeight: selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? 0 : 520,
-                maxHeight: selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? .infinity : nil
+                minHeight: selectedTab == 3 || selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? 0 : 520,
+                maxHeight: selectedTab == 3 || selectedTab == 4 || selectedTab == 6 || selectedTab == 8 ? .infinity : nil
             )
 
             if !isEmbeddedInTab {
-                if selectedTab != 4 && selectedTab != 6 && selectedTab != 8 {
+                if selectedTab != 3 && selectedTab != 4 && selectedTab != 6 && selectedTab != 8 {
                     Spacer()
                 }
                 Divider()
@@ -1029,8 +1094,15 @@ struct StatisticsView: View {
             appState.selectedEmailCallsign = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             appState.selectedEmailAddress = email
             appState.selectedEmailQSO = record
-            appState.selectedEmailTemplate = "LoTW/QRZ Confirmation"
-            appState.selectedEmailUnconfirmedQSOs = [record]
+            appState.selectedEmailTemplate = DXCCConfirmationEmail.templateName
+            let targetCallsign = appState.selectedEmailCallsign
+            let targetCountry = ConfirmationOpportunityIndex.normalizedCountry(for: record)
+            let operatorQSOs = appState.qsoRecords.filter {
+                !$0.isConfirmed
+                    && $0["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == targetCallsign
+                    && ConfirmationOpportunityIndex.normalizedCountry(for: $0) == targetCountry
+            }
+            appState.selectedEmailUnconfirmedQSOs = operatorQSOs.isEmpty ? [record] : operatorQSOs
             appState.selectedEmailIncomingRequest = nil
             appState.showEmailComposer = true
         }
@@ -1073,9 +1145,6 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
         let matrixSummary = currentSnapshot.countryBandMatrixSummaries[countryBandContinent.rawValue]
             ?? CountryBandMatrixSummary(coverage: continentCoverage)
         let visibleCoverage = visibleCountryBandCoverage(in: continentCoverage, summary: matrixSummary)
-        let strongestBand = AmateurBandSettings.coreBands.max {
-            matrixSummary.confirmedByBand[$0, default: 0] < matrixSummary.confirmedByBand[$1, default: 0]
-        }
 
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -1085,7 +1154,8 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                     }
                 }
                 .pickerStyle(.menu)
-                .frame(width: 150)
+                .frame(width: 210)
+                .help(countryBandContinent.title)
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -1103,6 +1173,11 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
 
                 Spacer(minLength: 6)
 
+                Text("Coverage")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
                 ViewThatFits(in: .horizontal) {
                     Picker("Coverage", selection: $countryBandCoverageScope) {
                         Text("Worked (\(matrixSummary.workedCountries))").tag(CountryBandCoverageScope.worked)
@@ -1112,6 +1187,7 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 460)
+                    .labelsHidden()
 
                     Picker("Coverage", selection: $countryBandCoverageScope) {
                         ForEach(CountryBandCoverageScope.allCases) { scope in
@@ -1120,7 +1196,18 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                     }
                     .pickerStyle(.menu)
                     .frame(width: 120)
+                    .labelsHidden()
                 }
+
+                Button {
+                    exportCountryBandsPDF(coverage: visibleCoverage)
+                } label: {
+                    Label("PDF", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Export the countries and bands currently shown to PDF")
+                .disabled(visibleCoverage.isEmpty)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -1130,15 +1217,6 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                 CountryBandSummaryChip(title: "Countries worked", value: matrixSummary.workedCountries, icon: "globe", color: .blue)
                 CountryBandSummaryChip(title: "Confirmed slots", value: matrixSummary.confirmedSlots, icon: "checkmark.circle.fill", color: .green)
                 CountryBandSummaryChip(title: "Pending slots", value: matrixSummary.pendingSlots, icon: "clock.fill", color: .orange)
-                if let strongestBand {
-                    CountryBandSummaryChip(
-                        title: "\(strongestBand.uppercased()) confirmed",
-                        value: matrixSummary.confirmedByBand[strongestBand, default: 0],
-                        icon: "chart.bar.fill",
-                        color: .purple
-                    )
-                        .help("\(strongestBand.uppercased()): confirmed country-band slots")
-                }
                 let totalSlots = continentCoverage.count * AmateurBandSettings.coreBands.count
                 let workedSlots = matrixSummary.confirmedSlots + matrixSummary.pendingSlots
                 let workedPercent = totalSlots == 0 ? 0 : Double(workedSlots) / Double(totalSlots) * 100
@@ -1159,6 +1237,69 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+
+            HStack(spacing: 8) {
+                Label("SKED bands", systemImage: "envelope.badge")
+                    .font(.caption.weight(.medium))
+                Button {
+                    showCountryBandSKEDBandPicker.toggle()
+                } label: {
+                    Label(selectedCountryBandSKEDBands.isEmpty ? "Choose bands" : "\(selectedCountryBandSKEDBands.count) selected",
+                          systemImage: "chevron.down")
+                        .lineLimit(1)
+                }
+                .popover(isPresented: $showCountryBandSKEDBandPicker, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Select SKED bands").font(.headline)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), alignment: .leading)], alignment: .leading, spacing: 8) {
+                            ForEach(AmateurBandSettings.coreBands, id: \.self) { band in
+                                Toggle(band.uppercased(), isOn: Binding(
+                                    get: { selectedCountryBandSKEDBands.contains(band) },
+                                    set: { selected in
+                                        if selected { selectedCountryBandSKEDBands.insert(band) }
+                                        else { selectedCountryBandSKEDBands.remove(band) }
+                                    }
+                                ))
+                                .toggleStyle(.checkbox)
+                            }
+                        }
+                        HStack {
+                            Button("Clear") { selectedCountryBandSKEDBands.removeAll() }
+                                .disabled(selectedCountryBandSKEDBands.isEmpty)
+                            Spacer()
+                            Button("Done") { showCountryBandSKEDBandPicker = false }
+                                .keyboardShortcut(.defaultAction)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 250)
+                }
+                .help("Select one or more bands without a confirmed QSO in each eligible country")
+
+                Text("\(countryBandSKEDCountryBands.count) countries with prior confirmation")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    guard !countryBandSKEDCountryBands.isEmpty else { return }
+                    let continent = countryBandContinent == .all ? "EU" : countryBandContinent.rawValue
+                    appState.pendingSKEDDirectoryRequest = SKEDDirectoryRequest(
+                        countryBands: countryBandSKEDCountryBands,
+                        continent: continent
+                    )
+                    appState.selectedTab = 7
+                } label: {
+                    Label("Find operators and prepare emails", systemImage: "paperplane")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(selectedCountryBandSKEDBands.isEmpty || countryBandSKEDCountryBands.isEmpty)
+                .help("Find directory operators in countries already confirmed in your log and prepare a personalized SKED invitation for each selected missing band")
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
 
             Divider()
 
@@ -1181,39 +1322,40 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                         (geometry.size.width - countryColumnWidth - totalsColumnWidth - 48) / CGFloat(AmateurBandSettings.coreBands.count)
                     )
 
-                    ScrollView(.vertical) {
-                        VStack(spacing: 0) {
-                            HStack(spacing: 3) {
-                                Text("DXCC ENTITY")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: countryColumnWidth, alignment: .leading)
-                                ForEach(AmateurBandSettings.coreBands, id: \.self) { band in
-                                    let confirmed = matrixSummary.confirmedByBand[band, default: 0]
-                                    let pending = matrixSummary.pendingByBand[band, default: 0]
-                                    VStack(spacing: 2) {
-                                        Text(band.uppercased())
-                                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                                        Text("\(confirmed)✓ · \(pending)◷")
-                                            .font(.system(size: 8, weight: .medium, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.75)
-                                    }
-                                    .frame(width: bandColumnWidth, height: 34)
-                                    .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                                    .help("\(band.uppercased()): \(confirmed) confirmed countries, \(pending) pending countries")
+                    VStack(spacing: 0) {
+                        HStack(spacing: 3) {
+                            Text("DXCC ENTITY")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: countryColumnWidth, alignment: .leading)
+                            ForEach(AmateurBandSettings.coreBands, id: \.self) { band in
+                                let confirmed = matrixSummary.confirmedByBand[band, default: 0]
+                                let pending = matrixSummary.pendingByBand[band, default: 0]
+                                VStack(spacing: 2) {
+                                    Text(band.uppercased())
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    Text("\(confirmed)✓ · \(pending)◷")
+                                        .font(.system(size: 8, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
                                 }
-                                Text("C/P/N")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: totalsColumnWidth)
+                                .frame(width: bandColumnWidth, height: 34)
+                                .background(Color(NSColor.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                                .help("\(band.uppercased()): \(confirmed) confirmed countries, \(pending) pending countries")
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 6)
-                            .frame(width: geometry.size.width, alignment: .leading)
-                            .background(Color(NSColor.controlBackgroundColor).opacity(0.55))
+                            Text("C/P/N")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: totalsColumnWidth)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .frame(width: geometry.size.width, alignment: .leading)
+                        .background(Color(NSColor.controlBackgroundColor).opacity(0.96))
+                        .overlay(alignment: .bottom) { Rectangle().fill(Color.secondary.opacity(0.18)).frame(height: 1) }
 
+                        ScrollView(.vertical) {
                             LazyVStack(spacing: 2) {
                                 ForEach(visibleCoverage) { coverage in
                                     let rowSummary = matrixSummary.rowsByCountry[coverage.country]
@@ -1271,8 +1413,8 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
                                     .overlay(alignment: .bottom) { Rectangle().fill(Color.secondary.opacity(0.10)).frame(height: 1) }
                                 }
                             }
+                            .padding(.bottom, 4)
                         }
-                        .padding(.bottom, 4)
                     }
                 }
                 .background(Color(NSColor.textBackgroundColor))
@@ -1317,6 +1459,52 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
             }
     }
 
+    private func exportCountryBandsPDF(coverage: [CountryBandCoverage]) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = suggestedCountryBandPDFFileName
+        panel.title = "Export Country Bands"
+        panel.prompt = "Export PDF"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            try CountryBandPDFExporter.export(
+                coverage: coverage,
+                continent: countryBandContinent.title,
+                scope: countryBandCoverageScope.rawValue,
+                search: countryBandSearchText,
+                to: url
+            )
+        } catch {
+            appState.alertTitle = "PDF Export Failed"
+            appState.alertMessage = error.localizedDescription
+            appState.showAlert = true
+        }
+    }
+
+    private var suggestedCountryBandPDFFileName: String {
+        var components = [
+            "YAAM",
+            "Country_Bands",
+            safePDFNameComponent(countryBandContinent.title),
+            safePDFNameComponent(countryBandCoverageScope.rawValue)
+        ]
+        let search = countryBandSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !search.isEmpty {
+            components.append("Search-\(safePDFNameComponent(String(search.prefix(36))))")
+        }
+        return components.joined(separator: "_") + ".pdf"
+    }
+
+    private func safePDFNameComponent(_ value: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let normalized = value.unicodeScalars
+            .map { allowed.contains($0) ? String($0) : "_" }
+            .joined()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return normalized.isEmpty ? "Filter" : normalized
+    }
+
     private func prepareCountryBandSKED(country: String, band: String) {
         guard let dxcc = DXCCEntityCatalog.entity(named: country),
               let entity = SKEDEntityCatalog.entities.first(where: { $0.code == dxcc.code }) else {
@@ -1349,7 +1537,7 @@ guard !callsign.isEmpty, let url = URL(string: urlString) else { return }
     private var confirmedProgressView: some View {
         let summary = progressSummary
         let ownerCall = appState.currentStationCallsign
-        let ownerConfirmedCount = appState.qsoRecords.filter(\.isConfirmed).count
+        let ownerConfirmedCount = currentSnapshot.confirmedCount
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1797,6 +1985,15 @@ private struct StatisticsPriorityChip: View {
 }
 
 private struct StatisticsQSOActionRow: View {
+    private static let qsoDateParser = GregorianDate.formatter(
+        "yyyyMMdd",
+        timeZone: TimeZone(secondsFromGMT: 0)
+    )
+    private static let qsoDateDisplayFormatter = GregorianDate.formatter(
+        "d MMM yyyy",
+        timeZone: TimeZone(secondsFromGMT: 0)
+    )
+
     let record: QSORecordModel
     let opportunity: QSOConfirmationOpportunity?
     let kind: StatisticsQSOActionKind
@@ -1821,7 +2018,11 @@ private struct StatisticsQSOActionRow: View {
     }
 
     private var detail: String {
-        let date = record["QSO_DATE"].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDate = record["QSO_DATE"].trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = Self.qsoDateParser.date(from: rawDate)
+            .flatMap { Self.qsoDateParser.string(from: $0) == rawDate ? $0 : nil }
+            .map { Self.qsoDateDisplayFormatter.string(from: $0) }
+            ?? rawDate
         let time = String(record["TIME_ON"].filter(\.isNumber).prefix(4))
         let band = ConfirmationOpportunityIndex.normalizedBand(for: record).uppercased()
         let mode = record["SUBMODE"].isEmpty ? record["MODE"] : record["SUBMODE"]

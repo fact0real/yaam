@@ -98,12 +98,16 @@ nonisolated enum ImportReviewAnalyzer {
         incoming: [[String: String]],
         existing: [QSORecordModel]
     ) -> PendingImportReview {
+        // A file can contain the same contact more than once. Fold exact identity matches
+        // before building review items so only one row can be added, while data supplied
+        // by another copy can still fill fields missing from the first one.
+        let incomingRecords = coalescedIncomingRecords(incoming)
         let exactLookup = Dictionary(grouping: existing, by: { normalizedUniqueKey($0.fields) })
         let baseLookup = Dictionary(grouping: existing, by: { QSOIdentity.baseKey(fields: $0.fields) })
         let relaxedLookup = Dictionary(grouping: existing, by: { relaxedKey($0.fields) })
         let callDateBandLookup = Dictionary(grouping: existing, by: { QSOIdentity.callDateBandKey(fields: $0.fields) })
 
-        let items = incoming.map { rawFields -> ImportReviewItem in
+        let items = incomingRecords.map { rawFields -> ImportReviewItem in
             let fields = normalizedFields(rawFields)
             let call = fields["CALL"] ?? ""
             let date = cleanDigits(fields["QSO_DATE"] ?? "")
@@ -119,10 +123,13 @@ nonisolated enum ImportReviewAnalyzer {
                 )
             }
 
+            let roundedMinuteMatch = callDateBandLookup[QSOIdentity.callDateBandKey(fields: fields)]?.first(where: {
+                QSOIdentity.isRoundedMinuteDuplicate(fields, $0.fields)
+            })
             let exactMatch = exactLookup[normalizedUniqueKey(fields)]?.first ??
                 baseLookup[QSOIdentity.baseKey(fields: fields)]?.first(where: {
                     QSOIdentity.areModesCompatible(QSOIdentity.effectiveMode(fields), QSOIdentity.effectiveMode($0.fields))
-                })
+                }) ?? roundedMinuteMatch
 
             if let match = exactMatch {
                 let updates = meaningfulUpdates(incoming: fields, existing: match.fields)
@@ -186,6 +193,32 @@ nonisolated enum ImportReviewAnalyzer {
         )
     }
 
+    private static func coalescedIncomingRecords(_ records: [[String: String]]) -> [[String: String]] {
+        var result: [[String: String]] = []
+        for rawFields in records {
+            let fields = normalizedFields(rawFields)
+            let exactKey = normalizedUniqueKey(fields)
+            let baseKey = QSOIdentity.baseKey(fields: fields)
+            let matchIndex = result.firstIndex { candidate in
+                if !exactKey.isEmpty && normalizedUniqueKey(candidate) == exactKey { return true }
+                if QSOIdentity.isRoundedMinuteDuplicate(fields, candidate) { return true }
+                guard !baseKey.isEmpty,
+                      QSOIdentity.baseKey(fields: candidate) == baseKey else { return false }
+                return QSOIdentity.areModesCompatible(
+                    QSOIdentity.effectiveMode(fields),
+                    QSOIdentity.effectiveMode(candidate)
+                )
+            }
+
+            if let matchIndex {
+                result[matchIndex] = mergeUpdate(incoming: fields, into: result[matchIndex])
+            } else {
+                result.append(fields)
+            }
+        }
+        return result
+    }
+
     static func mergeUpdate(incoming: [String: String], into existing: [String: String]) -> [String: String] {
         var merged = existing
         let incomingByKey = Dictionary(incoming.map { ($0.key.uppercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
@@ -220,6 +253,19 @@ nonisolated enum ImportReviewAnalyzer {
                 }
             }
         }
+        if QSOIdentity.isRoundedMinuteDuplicate(incoming, existing) {
+            if hasMorePreciseTime(incoming, than: existing) {
+                for field in ["TIME_ON", "TIME_OFF"] {
+                    if let value = incoming[field], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        merged[field] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+            if frequencyDecimalPrecision(incoming["FREQ"] ?? "") > frequencyDecimalPrecision(existing["FREQ"] ?? ""),
+               let frequency = incoming["FREQ"], !frequency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                merged["FREQ"] = frequency.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
         if let comment = merged["COMMENT"] {
             let cleaned = QSOMetadataFormatter.cleanComment(comment)
             if cleaned.isEmpty {
@@ -238,7 +284,7 @@ nonisolated enum ImportReviewAnalyzer {
     }
 
     private static func meaningfulUpdates(incoming: [String: String], existing: [String: String]) -> [String] {
-        incoming.compactMap { key, value in
+        var updates = incoming.compactMap { key, value -> String? in
             guard !value.isEmpty else { return nil }
             let oldValue = existing[key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if oldValue.isEmpty { return key }
@@ -247,6 +293,28 @@ nonisolated enum ImportReviewAnalyzer {
             if uploadStatusFields[key] != nil, isUploaded(value), !isUploaded(oldValue) { return key }
             return nil
         }
+        if QSOIdentity.isRoundedMinuteDuplicate(incoming, existing) {
+            if hasMorePreciseTime(incoming, than: existing), !updates.contains("TIME_ON") {
+                updates.append("TIME_ON")
+            }
+            if frequencyDecimalPrecision(incoming["FREQ"] ?? "") > frequencyDecimalPrecision(existing["FREQ"] ?? ""),
+               !updates.contains("FREQ") {
+                updates.append("FREQ")
+            }
+        }
+        return updates
+    }
+
+    private static func hasMorePreciseTime(_ candidate: [String: String], than current: [String: String]) -> Bool {
+        guard let candidateSeconds = QSOIdentity.secondsFromMidnight(candidate),
+              let currentSeconds = QSOIdentity.secondsFromMidnight(current) else { return false }
+        return candidateSeconds % 60 != 0 && currentSeconds % 60 == 0
+    }
+
+    private static func frequencyDecimalPrecision(_ rawValue: String) -> Int {
+        let normalized = rawValue.replacingOccurrences(of: ",", with: ".")
+        guard let decimal = normalized.firstIndex(of: ".") else { return 0 }
+        return normalized[normalized.index(after: decimal)...].prefix(while: \.isNumber).count
     }
 
     /// QRZ's own status, APP_QRZLOG_STATUS: pending (NONE, N, QUEUED, ERROR or any other value) < UPLOADED < confirmed

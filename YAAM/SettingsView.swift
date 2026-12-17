@@ -51,6 +51,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case clubs = "clubs"
 
     // Log Sync & Imports
+    case autoPi8 = "autoPi8"
     case sdrControl = "sdrControl"
     case externalADIF = "externalADIF"
     case on4kst = "on4kst"
@@ -84,6 +85,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .hrdlog: return "HRDLog.net"
         case .hamqth: return "HamQTH"
         case .clubs: return "Clubs & Rosters"
+        case .autoPi8: return "AutoPi8 Hub Log"
         case .sdrControl: return "SDR-Control (iCloud)"
         case .externalADIF: return "ADIF Live Sync"
         case .on4kst: return "ON4KST DX Chat"
@@ -115,6 +117,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .hrdlog: return "globe.badge.chevron.backward"
         case .hamqth: return "person.text.rectangle"
         case .clubs: return "person.3.sequence.fill"
+        case .autoPi8: return "antenna.radiowaves.left.and.right"
         case .sdrControl: return "ipad.and.iphone"
         case .externalADIF: return "arrow.triangle.2.circlepath.doc.on.clipboard"
         case .on4kst: return "bubble.left.and.bubble.right.fill"
@@ -146,6 +149,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .hrdlog: return "Automatic real-time QSO uploads and web logbook sync"
         case .hamqth: return "Free XML callbook lookup and online log synchronization"
         case .clubs: return "Offline membership databases: SKCC, CWops, FISTS, LICW, 30MDG, EPC"
+        case .autoPi8: return "Secure login and periodic ADIF import from the AutoPi8 Central Hub"
         case .sdrControl: return "iCloud SmartSDR.smartsdrlog sync, FT8 UDP, and offline outbox"
         case .externalADIF: return "Automatic background import from WSJT-X, JTDX, GridTracker, Log4OM"
         case .on4kst: return "VHF/UHF/Microwave/160m real-time propagation chat and DX skeds"
@@ -166,7 +170,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
             return .stationAndHardware
         case .qrz, .qrzRank, .lotw, .clubLog, .eqsl, .wavelog, .hrdlog, .hamqth, .clubs:
             return .cloudAndLogbooks
-        case .sdrControl, .externalADIF, .on4kst, .smtp:
+        case .autoPi8, .sdrControl, .externalADIF, .on4kst, .smtp:
             return .syncAndImports
         case .dataSafety, .softwareUpdates, .antennaWeatherSafety, .assistant, .audioAlerts, .waitAndPounce, .bustedCallsigns:
             return .safetyAndAI
@@ -233,6 +237,12 @@ struct SettingsView: View {
     @AppStorage("externalADIFAutoSyncEnabled") private var externalADIFAutoSyncEnabled = false
     @AppStorage("externalADIFSyncIntervalMinutes") private var externalADIFSyncIntervalMinutes = 15.0
     @State private var externalADIFLogPaths: [String] = []
+    @AppStorage("autoPi8HubURL") private var autoPi8HubURL = "https://autopi8.asis.sh"
+    @AppStorage("autoPi8LogbookSyncEnabled") private var autoPi8LogbookSyncEnabled = false
+    @AppStorage("autoPi8LogbookSyncIntervalMinutes") private var autoPi8LogbookSyncIntervalMinutes = 30.0
+    @State private var autoPi8HubUsername = ""
+    @State private var autoPi8HubPassword = ""
+    @State private var autoPi8CredentialStatus = ""
     @AppStorage("sdrControlLogbookPath") private var sdrControlLogbookPath = ""
     @AppStorage("sdrControlPeriodicSyncEnabled") private var sdrControlPeriodicSyncEnabled = false
     @AppStorage("sdrControlPeriodicSyncIntervalMinutes") private var sdrControlPeriodicSyncIntervalMinutes = 15.0
@@ -467,6 +477,9 @@ struct SettingsView: View {
 
         case .clubs:
             clubsView
+
+        case .autoPi8:
+            autoPi8HubLogView
 
         case .sdrControl:
             sdrControlView
@@ -1517,6 +1530,87 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - AutoPi8 Hub Log Form
+    private var autoPi8HubLogView: some View {
+        Form {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("AutoPi8 Central Hub Log")
+                    .font(.headline)
+
+                TextField("Hub HTTPS URL:", text: $autoPi8HubURL)
+                    .textFieldStyle(.roundedBorder)
+
+                TextField("Username:", text: $autoPi8HubUsername)
+                    .textFieldStyle(.roundedBorder)
+                    .textContentType(.username)
+
+                SecureField("Password:", text: $autoPi8HubPassword)
+                    .textFieldStyle(.roundedBorder)
+                    .textContentType(.password)
+
+                Label("Login details are stored in the YAAM credential vault and used only to download the Hub ADIF export.", systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button("Save Login") {
+                        let usernameSaved = CredentialVault.set(autoPi8HubUsername, for: .autoPi8HubUsername)
+                        let passwordSaved = CredentialVault.set(autoPi8HubPassword, for: .autoPi8HubPassword)
+                        autoPi8CredentialStatus = usernameSaved && passwordSaved ? "Saved" : "Could not save login in the credential vault"
+                        if usernameSaved && passwordSaved {
+                            autoPi8HubUsername = ""
+                            autoPi8HubPassword = ""
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(autoPi8HubUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || autoPi8HubPassword.isEmpty)
+
+                    Button("Remove Login", role: .destructive) {
+                        let usernameRemoved = CredentialVault.delete(.autoPi8HubUsername)
+                        let passwordRemoved = CredentialVault.delete(.autoPi8HubPassword)
+                        autoPi8CredentialStatus = usernameRemoved && passwordRemoved ? "Removed" : "Could not remove login from the credential vault"
+                    }
+                    credentialStatus(autoPi8CredentialStatus)
+                }
+
+                Toggle("Import periodically", isOn: $autoPi8LogbookSyncEnabled)
+                    .onChange(of: autoPi8LogbookSyncEnabled) { _, _ in
+                        appState.configureAutoPi8LogbookSync()
+                    }
+
+                HStack {
+                    Text("Interval:")
+                    Stepper(
+                        "\(Int(autoPi8LogbookSyncIntervalMinutes)) minutes",
+                        value: $autoPi8LogbookSyncIntervalMinutes,
+                        in: 5...1440,
+                        step: 5
+                    )
+                    .onChange(of: autoPi8LogbookSyncIntervalMinutes) { _, _ in
+                        appState.configureAutoPi8LogbookSync()
+                    }
+                }
+
+                HStack {
+                    Button("Sync Now") {
+                        appState.syncAutoPi8Logbook()
+                    }
+                    if appState.autoPi8LogbookSyncStatus == "Downloading AutoPi8 ADIF…" {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(appState.autoPi8LogbookSyncStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("YAAM signs in to the Central Hub, downloads its ADIF export, and safely merges new contacts and confirmation updates into the active Master Log. Similar contacts remain subject to YAAM's existing duplicate and conflict checks.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .padding()
+        }
+    }
+
     // MARK: - External ADIF Sync Form
     private var externalADIFView: some View {
         Form {
@@ -1763,6 +1857,8 @@ struct SettingsView: View {
         clubLogAPIKey = CredentialVault.value(for: .clubLogAPIKey)
         eqslPassword = CredentialVault.value(for: .eqslPassword)
         wavelogAPIKey = CredentialVault.value(for: .wavelogAPIKey)
+        autoPi8HubUsername = CredentialVault.value(for: .autoPi8HubUsername)
+        autoPi8HubPassword = CredentialVault.value(for: .autoPi8HubPassword)
         refreshSDRControlPath()
         externalADIFLogPaths = appState.configuredExternalADIFLogPaths()
     }

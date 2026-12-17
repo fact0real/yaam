@@ -1,6 +1,6 @@
 import Foundation
 
-struct TodayActivityComparison: Sendable {
+nonisolated struct TodayActivityComparison: Sendable {
     let todayCount: Int
     let previousDayCounts: [Int]
 
@@ -16,7 +16,7 @@ struct TodayActivityComparison: Sendable {
 
 /// Counts today's contacts and the previous seven calendar days up to the same local clock time.
 /// Calendar dates are used so daylight saving changes do not shift the comparison hour.
-struct TodayActivityComparisonCounter {
+nonisolated struct TodayActivityComparisonCounter {
     private let windows: [DateInterval]
     private var counts: [Int]
 

@@ -162,7 +162,7 @@ extension AppState {
         }
     }
 
-    func persistCurrentWorkspace(reason: String) throws {
+    func persistCurrentWorkspace(reason: String, replaceMissingRecords: Bool = false) throws {
         guard let database = logbookDatabase else { throw YAAMPersistenceError.databaseUnavailable }
         guard let profileID = activeStationProfileID else { throw YAAMPersistenceError.noActiveStation }
         guard loadedWorkspaceProfileID == profileID else { throw YAAMPersistenceError.workspaceNotLoaded }
@@ -172,7 +172,7 @@ extension AppState {
                 profileID: profileID,
                 headers: tableHeaders,
                 records: records,
-                replaceMissingRecords: false
+                replaceMissingRecords: replaceMissingRecords
             )
         }
         try database.recordAudit(action: "workspace-saved", detail: "\(reason): \(records.count) QSOs", profileID: profileID)
@@ -349,6 +349,7 @@ extension AppState {
     }
 
     func commitPendingImport() {
+        guard !isLoading else { return }
         guard let review = pendingImportReview else { return }
         guard let destinationProfileID = review.destinationProfileID,
               destinationProfileID == activeStationProfileID else {
@@ -366,18 +367,22 @@ extension AppState {
                 _ = try database.createBackup(reason: "Before importing \(review.sourceName)")
             }
 
-            var added = 0
             var updated = 0
             // Prepare the entire import before publishing it. Mutating each element of
             // qsoRecords triggers its observer, which compares the whole workspace.
-            var importedRecords = qsoRecords
+            let originalRecords = qsoRecords
+            let originalHeaders = tableHeaders
+            let startingRevision = qsoRecordsRevision
+            var importedRecords = originalRecords
+            var addedRecordIDs = Set<UUID>()
             for item in selected {
                 switch item.kind {
                 case .newQSO, .potentialConflict:
                     let fields = stationTaggedFields(item.incomingFields)
                     guard !isSelfContact(fields) else { continue }
-                    importedRecords.append(QSORecordModel(index: importedRecords.count + 1, fields: fields))
-                    added += 1
+                    let record = QSORecordModel(index: importedRecords.count + 1, fields: fields)
+                    importedRecords.append(record)
+                    addedRecordIDs.insert(record.id)
                 case .confirmationUpdate:
                     guard let targetID = item.matchingRecordID,
                           let index = importedRecords.firstIndex(where: { $0.id == targetID }) else { continue }
@@ -394,31 +399,70 @@ extension AppState {
             }
 
             for index in importedRecords.indices { importedRecords[index].index = index + 1 }
-            qsoRecords = importedRecords
-            let importedHeaders = review.headers + selected.flatMap { Array($0.incomingFields.keys) }
-            for header in importedHeaders where !tableHeaders.contains(header) {
-                tableHeaders.append(header)
-            }
+            isLoading = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let merged = await Task.detached(priority: .userInitiated) {
+                    SDRControlMergeEngine.merge(
+                        localRecords: importedRecords,
+                        incomingFields: [],
+                        allowRoundedMinuteMatches: true
+                    )
+                }.value
 
-            try persistCurrentWorkspace(reason: "Imported \(review.sourceName)")
-            if added > 0 {
-                ConfirmationSyncCheckpointStore.invalidate(profileID: destinationProfileID)
-                appendLog("Confirmation baseline will be rebuilt because the import added \(added) QSO(s).")
+                guard self.activeStationProfileID == destinationProfileID,
+                      self.loadedWorkspaceProfileID == destinationProfileID else {
+                    self.isLoading = false
+                    return
+                }
+                guard self.qsoRecordsRevision == startingRevision else {
+                    self.isLoading = false
+                    self.presentPersistenceError(LogbookDatabaseError.unavailable(
+                        "The log changed during import. YAAM kept the newer contacts; reopen the source log and retry."
+                    ))
+                    return
+                }
+
+                let survivingAdded = merged.records.filter { addedRecordIDs.contains($0.id) }.count
+                let consolidated = merged.removedDuplicates
+                var importedHeaders = review.headers + selected.flatMap { Array($0.incomingFields.keys) }
+                importedHeaders.append(contentsOf: merged.records.flatMap { Array($0.fields.keys) })
+                var nextHeaders = originalHeaders
+                for header in importedHeaders where !nextHeaders.contains(header) { nextHeaders.append(header) }
+
+                do {
+                    self.qsoRecords = merged.records
+                    self.tableHeaders = nextHeaders
+                    try self.persistCurrentWorkspace(
+                        reason: "Imported \(review.sourceName)",
+                        replaceMissingRecords: consolidated > 0
+                    )
+                    if survivingAdded > 0 {
+                        ConfirmationSyncCheckpointStore.invalidate(profileID: destinationProfileID)
+                        self.appendLog("Confirmation baseline will be rebuilt because the import added \(survivingAdded) QSO(s).")
+                    }
+                    self.refreshAwardProgress()
+                    self.updateMobileCompanionSnapshot()
+                    try self.logbookDatabase?.recordAudit(
+                        action: "log-imported",
+                        detail: "\(review.sourceName): \(survivingAdded) added, \(updated) updated, \(consolidated) duplicates consolidated",
+                        profileID: self.activeStationProfileID
+                    )
+                    self.pendingImportReview = nil
+                    self.showImportReviewSheet = false
+                    self.isLoading = false
+                    self.refreshDatabaseSafetyState()
+                    self.alertTitle = "Import Complete"
+                    self.alertMessage = "Added \(survivingAdded) new QSO(s), updated \(updated) existing QSO(s), and consolidated \(consolidated) duplicate row(s). A restore point was created first."
+                    self.showAlert = true
+                    self.playActivitySound(.success)
+                } catch {
+                    self.qsoRecords = originalRecords
+                    self.tableHeaders = originalHeaders
+                    self.isLoading = false
+                    self.presentPersistenceError(error)
+                }
             }
-            refreshAwardProgress()
-            updateMobileCompanionSnapshot()
-            try logbookDatabase?.recordAudit(
-                action: "log-imported",
-                detail: "\(review.sourceName): \(added) added, \(updated) updated",
-                profileID: activeStationProfileID
-            )
-            pendingImportReview = nil
-            showImportReviewSheet = false
-            refreshDatabaseSafetyState()
-            alertTitle = "Import Complete"
-            alertMessage = "Added \(added) new QSO(s) and updated \(updated) existing confirmation(s). A restore point was created first."
-            showAlert = true
-            playActivitySound(.success)
         } catch {
             presentPersistenceError(error)
         }

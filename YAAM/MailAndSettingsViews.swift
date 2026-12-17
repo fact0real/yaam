@@ -17,6 +17,8 @@ struct EmailComposerView: View {
     @State private var emailSubject: String = ""
     @State private var emailBody: String = ""
     @State private var isSending: Bool = false
+    @State private var weeklyDXCCFollowUpEnabled = true
+    @State private var hasActiveDXCCFollowUp = false
     @State private var cardPreviewURL: URL?
     @State private var cardStationProfileID: UUID?
     @State private var cardAttachmentData: Data?
@@ -38,7 +40,7 @@ Warm 73,
     @State private var showDebugLog: Bool = false
     @State private var smtpDebugOutput: String = ""
     
-    let templates = ["QSL Card Request", "Sked Request", "LoTW/QRZ Confirmation", "QRZ Rank Congratulations & QSL", "QRZ Incoming Details", "QSL Card Delivery"]
+    let templates = ["QSL Card Request", "Sked Request", "LoTW/QRZ Confirmation", DXCCConfirmationEmail.templateName, "QRZ Rank Congratulations & QSL", "QRZ Incoming Details", "QSL Card Delivery"]
     
     // DIRECT RESOLVER: Always prioritize the exact clicked row record!
     private var currentQSO: QSORecordModel? {
@@ -190,6 +192,37 @@ Warm 73,
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.blue.opacity(0.16)))
             }
             
+            if selectedTemplate == DXCCConfirmationEmail.templateName {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Automatically follow up every week until confirmed", isOn: $weeklyDXCCFollowUpEnabled)
+                        .font(.callout.weight(.medium))
+                        .disabled(!canScheduleDXCCFollowUp)
+                        .onChange(of: weeklyDXCCFollowUpEnabled) { _, _ in loadTemplate(selectedTemplate) }
+                    Text("YAAM checks LoTW and QRZ before each reminder. Reminders are sent while YAAM is open; they stop when the QSO is confirmed or removed from your log.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !canScheduleDXCCFollowUp {
+                        Text("An exact QSO date and time are needed to track this follow-up.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if hasActiveDXCCFollowUp {
+                        Button("Stop scheduled reminders", role: .destructive) {
+                            DXCCConfirmationFollowUpScheduler.cancel(
+                                profileID: appState.activeStationProfileID,
+                                qsos: unconfirmedQSOsForRequest
+                            )
+                            hasActiveDXCCFollowUp = false
+                            weeklyDXCCFollowUpEnabled = false
+                            loadTemplate(selectedTemplate)
+                        }
+                        .font(.caption)
+                    }
+                }
+                .padding(9)
+                .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            }
+
             Divider()
             
             TextField("Subject", text: $emailSubject)
@@ -281,6 +314,12 @@ Warm 73,
             } else if let qso = currentQSO, qso.isConfirmed {
                 selectedTemplate = "QSL Card Delivery"
             }
+            if selectedTemplate == DXCCConfirmationEmail.templateName {
+                hasActiveDXCCFollowUp = DXCCConfirmationFollowUpScheduler.hasSchedule(
+                    profileID: appState.activeStationProfileID, qsos: unconfirmedQSOsForRequest
+                )
+                weeklyDXCCFollowUpEnabled = hasActiveDXCCFollowUp || canScheduleDXCCFollowUp
+            }
             loadTemplate(selectedTemplate)
         }
         .onChange(of: appState.selectedEmailCallsign) { _, _ in
@@ -291,6 +330,12 @@ Warm 73,
             resetDraftContext()
         }
     }
+
+    private var canScheduleDXCCFollowUp: Bool {
+        !unconfirmedQSOsForRequest.isEmpty && unconfirmedQSOsForRequest.allSatisfy {
+            !QSOIdentity.exactKey(fields: $0.fields).isEmpty
+        }
+    }
     
     // MARK: - Template Engine with Exact QSO Details Extractor
     private func loadTemplate(_ template: String) {
@@ -298,6 +343,20 @@ Warm 73,
         let myCall = resolvedMyCallsign
         let targetCall = appState.selectedEmailCallsign
         let requestQSOs = unconfirmedQSOsForRequest
+
+        if template == DXCCConfirmationEmail.templateName {
+            let message = DXCCConfirmationEmail.message(
+                callsign: targetCall,
+                greeting: appState.resolveFirstName(for: targetCall, explicitName: requestQSOs.first?["NAME"]),
+                station: myCall,
+                qsos: requestQSOs,
+                coverage: appState.confirmationOpportunityIndex.countryBandCoverage,
+                includesWeeklyFollowUp: weeklyDXCCFollowUpEnabled
+            )
+            emailSubject = message.subject
+            emailBody = message.body
+            return
+        }
 
         if !requestQSOs.isEmpty && (template == "QSL Card Request" || template == "LoTW/QRZ Confirmation") {
             let message = appState.confirmationRequestMessage(callsign: targetCall, templateName: template, qsos: requestQSOs)
@@ -552,6 +611,8 @@ Warm 73,
         let incomingDetailsDraft = isIncomingDetailsDraft
         let attachmentData = shouldAttach ? cardAttachmentData : nil
         let attachmentName = shouldAttach ? cardAttachmentName : nil
+        let followUpQSOs = unconfirmedQSOsForRequest
+        let scheduleDXCCFollowUp = selectedTemplate == DXCCConfirmationEmail.templateName && weeklyDXCCFollowUpEnabled
         
         appState.sendEmail(
             to: recipient,
@@ -560,11 +621,24 @@ Warm 73,
             attachmentData: attachmentData,
             attachmentName: attachmentName,
             callsign: appState.selectedEmailCallsign,
-            historyKind: incomingDetailsDraft ? QRZIncomingBulkMail.historyKind : nil
+            historyKind: incomingDetailsDraft
+                ? QRZIncomingBulkMail.historyKind
+                : (selectedTemplate == DXCCConfirmationEmail.templateName ? DXCCConfirmationEmail.historyKind : nil)
         ) { success, log in
             DispatchQueue.main.async {
                 self.isSending = false
                 if success {
+                    if scheduleDXCCFollowUp {
+                        DXCCConfirmationFollowUpScheduler.schedule(
+                            profileID: self.appState.activeStationProfileID,
+                            callsign: self.appState.selectedEmailCallsign,
+                            email: recipient,
+                            station: self.resolvedMyCallsign,
+                            qsos: followUpQSOs,
+                            subject: subject,
+                            body: body
+                        )
+                    }
                     if shouldAttach, let qso = targetQSO {
                         self.appState.markRecordAsQSLSent(id: qso.id, via: "E")
                     }

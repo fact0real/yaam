@@ -61,6 +61,24 @@ struct ConfirmationOpportunityRegression {
         precondition(southAfrica.bands.first { $0.band == "17m" }?.state == .worked)
         precondition(index.opportunity(for: pendingSouthAfrica.id)?.grid != nil)
 
+        // A country confirmation on one band must not suppress a new country-band
+        // opportunity from the bulk DXCC email recipient list.
+        let ti5rrConfirmed = QSORecordModel(fields: [
+            "CALL": "TI5RR",
+            "COUNTRY": "Costa Rica",
+            "BAND": "20M",
+            "LOTW_QSL_RCVD": "Y"
+        ])
+        let ti5rrNewBand = QSORecordModel(fields: [
+            "CALL": "TI5RR",
+            "COUNTRY": "Costa Rica",
+            "BAND": "17M",
+            "EMAIL": "ti5rr@example.net"
+        ])
+        let ti5rrRecipients = makeUnconfirmedDXCCRecipients(records: [ti5rrConfirmed, ti5rrNewBand])
+        precondition(ti5rrRecipients.map(\.callsign) == ["TI5RR"])
+        precondition(ti5rrRecipients[0].qsos.map { $0["BAND"] } == ["17M"])
+
         // Kosovo DXCC entity verification
         let kosovo = require(index.countryBandCoverage.first { $0.country == "Kosovo" })
         precondition(!kosovo.isWorked)

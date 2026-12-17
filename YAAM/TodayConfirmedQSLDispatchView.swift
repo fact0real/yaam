@@ -159,6 +159,10 @@ Warm 73,
         .onAppear {
             initializeSelection()
         }
+        .onReceive(appState.$logbookQuickFilterSummary) { summary in
+            guard localRecords.isEmpty, !summary.todayConfirmedRecords.isEmpty else { return }
+            initializeSelection()
+        }
         .alert(isPresented: $showAlert) {
             Alert(title: Text(alertTitle), message: Text(alertMessage), dismissButton: .default(Text("OK")))
         }

@@ -243,7 +243,22 @@ extension AppState {
         guard !isSelfContact(fields) else { return }
         let newRecord = QSORecordModel(index: qsoRecords.count + 1, fields: fields)
 
-        guard !qsoRecords.contains(where: { $0.uniqueKey == newRecord.uniqueKey }) else {
+        if let duplicateIndex = qsoRecords.firstIndex(where: {
+            $0.uniqueKey == newRecord.uniqueKey || QSOIdentity.isRoundedMinuteDuplicate($0.fields, fields)
+        }) {
+            let oldFields = qsoRecords[duplicateIndex].fields
+            let oldHeaders = tableHeaders
+            let mergedFields = ImportReviewAnalyzer.mergeUpdate(incoming: fields, into: oldFields)
+            guard mergedFields != oldFields else { return }
+            qsoRecords[duplicateIndex].fields = mergedFields
+            tableHeaders.append(contentsOf: mergedFields.keys.filter { !tableHeaders.contains($0) }.sorted())
+            do {
+                try persistCurrentWorkspace(reason: "Enriched duplicate digital modem QSO")
+            } catch {
+                qsoRecords[duplicateIndex].fields = oldFields
+                tableHeaders = oldHeaders
+                appendLog("Digital modem QSO enrichment failed: \(error.localizedDescription)")
+            }
             return
         }
 

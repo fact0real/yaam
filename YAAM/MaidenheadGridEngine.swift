@@ -61,7 +61,7 @@ public enum MaidenheadGridEngine {
     }
 
     /// Converts a Maidenhead locator (2, 4, or 6 characters) to its bounding box and center coordinate
-    public static func boundingBox(for locator: String) -> MaidenheadBoundingBox? {
+    nonisolated public static func boundingBox(for locator: String) -> MaidenheadBoundingBox? {
         guard let box = PreciseGridLocator.bounds(locator) else { return nil }
         return MaidenheadBoundingBox(grid: box.grid, minLat: box.minLatitude,
             maxLat: box.minLatitude + box.latitudeSize, minLon: box.minLongitude,

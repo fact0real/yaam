@@ -36,6 +36,21 @@ struct CallsignEntityRegression {
         let catalog = DXCCDatabase.allEntities
         check("all 340 active DXCC entities appear in the catalog", catalog.count == 340, "\(catalog.count)")
         check("entity names are unique", Set(catalog.map(\.entityName)).count == catalog.count)
+        check("every active DXCC entity has a specific flag", catalog.allSatisfy { $0.flagEmoji != "🌐" },
+              catalog.filter { $0.flagEmoji == "🌐" }.map(\.entityName).joined(separator: ", "))
+        for (name, flag) in [
+            ("Chagos Islands", "🇮🇴"),
+            ("Chesterfield Islands", "🇫🇷"),
+            ("Swains Island", "🇦🇸"),
+            ("Tokelau Islands", "🇹🇰")
+        ] {
+            check("\(name) has its territory flag in the Station entity catalog",
+                  catalog.first { $0.entityName == name }?.flagEmoji == flag)
+            check("\(name) country label resolves to its flag",
+                  countryToFlag(name, allowCallsignFallback: false) == flag)
+            check("\(name) explicit QSO country preserves its flag",
+                  DXCCDatabase.resolve(callsign: "TEST1", country: name).flagEmoji == flag)
+        }
         for name in ["Banaba Island", "Temotu Province", "South Cook Islands", "ITU HQ", "United Nations HQ", "Antarctica"] {
             check("\(name) appears in the complete catalog", catalog.contains { $0.entityName == name })
         }
@@ -75,12 +90,53 @@ struct CallsignEntityRegression {
             ("W4/EP2AES/P", "United States"), ("W4/EP2AES/P/QRP", "United States"),
             ("EA8/EA3JIC/P", "Canary Islands"), ("KH6/EA3JIC", "Hawaii"),
             ("MM/EA3JIC", "Scotland"), ("M/EA3JIC", "England"), ("FF/EA3JIC", "France"),
-            ("SV/A", "Mount Athos")
+            ("SV/A", "Mount Athos"), ("DR800WE", "Germany"), ("DA1ABC", "Germany"),
+            ("DB1ABC", "Germany"), ("DC1ABC", "Germany"), ("DD1ABC", "Germany"),
+            ("DE1ABC", "Germany"), ("DI1ABC", "Germany"), ("DN1ABC", "Germany"),
+            ("DQ1ABC", "Germany"), ("DR800WE", "Germany"), ("JJ8DEN", "Japan"), ("JL4DJM", "Japan"),
+            ("JO4CFV", "Japan"), ("JO1QNO", "Japan"), ("JP1ABC", "Japan"),
+            ("JS1ABC", "Japan")
         ]
         for (call, expected) in entities {
             let entity = DXCCDatabase.resolve(callsign: call)
             check("\(call) resolves to \(expected)", entity.entityName == expected, entity.entityName)
         }
+        for (call, country, expectedName, expectedFlag) in [
+            ("DR800WE", "Germany", "Germany", "🇩🇪"),
+            ("SV9ABC", "Greece", "Greece", "🇬🇷"),
+            ("GI5RPG", "Northern Ireland", "Northern Ireland", "🇬🇧")
+        ] {
+            let entity = DXCCDatabase.resolve(callsign: call, country: country)
+            check("\(call) with \(country) resolves to \(expectedName) and displays its supported flag",
+                  entity.entityName == expectedName && entity.flagEmoji == expectedFlag,
+                  "\(entity.entityName) / \(entity.flagEmoji)")
+        }
+        for (call, country) in [("7Q5MP", "Malawi"), ("TK5AE", "Corsica"), ("V640FSM", "Micronesia"), ("4U1A", "United Nations HQ")] {
+            let result = DXCCDatabase.resolve(callsign: call, country: country)
+            check("\(call) uses the known \(country) flag when its prefix is missing", result.flagEmoji == countryToFlag(country), result.flagEmoji)
+        }
+        let countryFlags: [(String, String)] = [
+            ("Central Africa", "🇨🇫"), ("North Macedonia (Republic of)", "🇲🇰"),
+            ("Northern Cyprus", "🇨🇾"), ("Pakistan (Islamic Rep of)", "🇵🇰"),
+            ("Reunion I.", "🇷🇪"), ("Seychelles Is.", "🇸🇨"),
+            ("UJ-UM Uzbekistan", "🇺🇿"), ("UK Sov. Base Areas on Cyprus", "🇬🇧")
+        ]
+        for (country, expected) in countryFlags {
+            check("\(country) country name resolves to its flag", countryToFlag(country) == expected, countryToFlag(country))
+            let result = DXCCDatabase.resolve(callsign: "", country: country)
+            check("\(country) stays correct without a callsign prefix", result.flagEmoji == expected, result.flagEmoji)
+        }
+        for (call, country, expected) in [
+            ("1B/TA1HZ", "Northern Cyprus", "🇨🇾"),
+            ("FR1GZ", "Reunion Is.", "🇷🇪"),
+            ("FM5GB", "Martinique", "🇲🇶"),
+            ("FS4WBS", "Saint Martin", "🇲🇫")
+        ] {
+            let result = DXCCDatabase.resolve(callsign: call, country: country)
+            check("\(call) respects its explicit \(country) location", result.flagEmoji == expected, result.flagEmoji)
+        }
+        check("Non-DXCC country data does not become a callsign-prefix flag", countryToFlag("Non-Dxcc") == "🌐", countryToFlag("Non-Dxcc"))
+        check("Unknown country data does not become a callsign-prefix flag", DXCCDatabase.resolve(callsign: "", country: "Unknown State").flagEmoji == "🌐")
         for call in ["EA3JIC/MM", "EP2AES/AM"] {
             let entity = DXCCDatabase.resolve(callsign: call)
             check("\(call) gets no country code and no zones", entity.countryCode == "--" && entity.cqZone == 0 && entity.ituZone == 0,

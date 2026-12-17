@@ -31,7 +31,7 @@ nonisolated enum SDRControlMergeEngine {
     static func merge(
         localRecords: [QSORecordModel],
         incomingFields: [[String: String]],
-        allowRoundedSDRMatches: Bool = false
+        allowRoundedMinuteMatches: Bool = false
     ) -> SDRControlMergeResult {
         var records: [QSORecordModel] = []
         records.reserveCapacity(localRecords.count + incomingFields.count)
@@ -61,12 +61,12 @@ nonisolated enum SDRControlMergeEngine {
                 indexBySDRID: indexBySDRID,
                 indexesByBaseKey: indexesByBaseKey,
                 indexesByCallDateBand: indexesByCallDateBand,
-                allowRoundedSDRMatches: allowRoundedSDRMatches
+                allowRoundedMinuteMatches: allowRoundedMinuteMatches
             ) {
                 records[existingIndex].fields = richestMergedFields(
                     records[existingIndex].fields,
                     record.fields,
-                    preferSDRCanonical: allowRoundedSDRMatches
+                    preferPreciseIdentity: allowRoundedMinuteMatches
                 )
                 register(
                     records[existingIndex].fields,
@@ -110,12 +110,12 @@ nonisolated enum SDRControlMergeEngine {
                 indexBySDRID: indexBySDRID,
                 indexesByBaseKey: indexesByBaseKey,
                 indexesByCallDateBand: indexesByCallDateBand,
-                allowRoundedSDRMatches: allowRoundedSDRMatches
+                allowRoundedMinuteMatches: allowRoundedMinuteMatches
             ) {
                 let merged = richestMergedFields(
                     records[existingIndex].fields,
                     incoming.fields,
-                    preferSDRCanonical: allowRoundedSDRMatches
+                    preferPreciseIdentity: allowRoundedMinuteMatches
                 )
                 if merged == records[existingIndex].fields {
                     skipped += 1
@@ -165,12 +165,12 @@ nonisolated enum SDRControlMergeEngine {
     private static func richestMergedFields(
         _ lhs: [String: String],
         _ rhs: [String: String],
-        preferSDRCanonical: Bool
+        preferPreciseIdentity: Bool
     ) -> [String: String] {
         let winner: [String: String]
         let loser: [String: String]
 
-        if preferSDRCanonical && prefersSDRIdentity(rhs, over: lhs) {
+        if preferPreciseIdentity && prefersSDRIdentity(rhs, over: lhs) {
             let rhsScore = richnessScore(rhs)
             let lhsScore = richnessScore(lhs)
             if lhsScore > rhsScore {
@@ -180,7 +180,7 @@ nonisolated enum SDRControlMergeEngine {
                 winner = rhs
                 loser = lhs
             }
-        } else if preferSDRCanonical && prefersSDRIdentity(lhs, over: rhs) {
+        } else if preferPreciseIdentity && prefersSDRIdentity(lhs, over: rhs) {
             let rhsScore = richnessScore(rhs)
             let lhsScore = richnessScore(lhs)
             if rhsScore > lhsScore {
@@ -224,7 +224,7 @@ nonisolated enum SDRControlMergeEngine {
         indexBySDRID: [String: Int],
         indexesByBaseKey: [String: [Int]],
         indexesByCallDateBand: [String: [Int]],
-        allowRoundedSDRMatches: Bool
+        allowRoundedMinuteMatches: Bool
     ) -> Int? {
         // 1. Match by APP_SDR_CONTROL_ID
         let sdrID = (fields["APP_SDR_CONTROL_ID"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -250,13 +250,13 @@ nonisolated enum SDRControlMergeEngine {
             }
         }
 
-        // 4. Relaxed / Rounded SDR matches (within 300s or rounded :00 minute)
-        if allowRoundedSDRMatches {
+        // 4. High-confidence rounded-minute identity (not a broad time-tolerance match).
+        if allowRoundedMinuteMatches {
             let callDateBand = QSOIdentity.callDateBandKey(fields: fields)
             if !callDateBand.isEmpty, let candidates = indexesByCallDateBand[callDateBand] {
                 if let match = candidates.first(where: { index in
                     records.indices.contains(index) &&
-                    isRoundedSDRDuplicate(records[index].fields, fields)
+                    QSOIdentity.isRoundedMinuteDuplicate(records[index].fields, fields)
                 }) {
                     return match
                 }
@@ -299,31 +299,6 @@ nonisolated enum SDRControlMergeEngine {
         }
     }
 
-    /// SDR-Control occasionally stores one rounded shadow row at `:00` and a
-    /// second, more precise row in the same minute. Only that narrow pattern is
-    /// accepted here so two genuine QSOs in a busy minute remain independent.
-    private static func isRoundedSDRDuplicate(
-        _ lhs: [String: String],
-        _ rhs: [String: String]
-    ) -> Bool {
-        guard QSOIdentity.callDateBandKey(fields: lhs) == QSOIdentity.callDateBandKey(fields: rhs),
-              QSOIdentity.areModesCompatible(QSOIdentity.effectiveMode(lhs), QSOIdentity.effectiveMode(rhs)),
-              let lhsTime = QSOIdentity.secondsFromMidnight(lhs),
-              let rhsTime = QSOIdentity.secondsFromMidnight(rhs),
-              lhsTime / 60 == rhsTime / 60 else {
-            return false
-        }
-
-        let lhsSecond = lhsTime % 60
-        let rhsSecond = rhsTime % 60
-        guard (lhsSecond == 0) != (rhsSecond == 0),
-              let lhsFrequency = frequencyMHz(lhs["FREQ"] ?? ""),
-              let rhsFrequency = frequencyMHz(rhs["FREQ"] ?? "") else {
-            return false
-        }
-        return abs(lhsFrequency - rhsFrequency) <= 0.001
-    }
-
     private static func prefersSDRIdentity(
         _ candidate: [String: String],
         over current: [String: String]
@@ -351,22 +326,6 @@ nonisolated enum SDRControlMergeEngine {
         let normalized = rawValue.replacingOccurrences(of: ",", with: ".")
         guard let decimal = normalized.firstIndex(of: ".") else { return 0 }
         return normalized[normalized.index(after: decimal)...].prefix(while: \.isNumber).count
-    }
-
-    private static func frequencyMHz(_ rawValue: String) -> Double? {
-        let upper = rawValue.uppercased()
-        let numeric = rawValue
-            .replacingOccurrences(of: ",", with: ".")
-            .filter { $0.isNumber || $0 == "." }
-        guard var value = Double(numeric), value > 0 else { return nil }
-        if upper.contains("GHZ") {
-            value *= 1_000
-        } else if upper.contains("KHZ") {
-            value /= 1_000
-        } else if (upper.contains("HZ") && !upper.contains("MHZ")) || value >= 1_000_000 {
-            value /= 1_000_000
-        }
-        return value
     }
 
     private static func richnessScore(_ fields: [String: String]) -> Int {

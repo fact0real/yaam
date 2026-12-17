@@ -199,8 +199,34 @@ extension AppState {
         fields = stationTaggedFields(fields)
         guard !isSelfContact(fields) else { throw QuickLogValidationError.selfContact }
         let record = QSORecordModel(index: qsoRecords.count + 1, fields: fields)
-        guard !qsoRecords.contains(where: { $0.uniqueKey == record.uniqueKey }) else {
-            throw QuickLogValidationError.exactDuplicate
+        if let duplicateIndex = qsoRecords.firstIndex(where: {
+            $0.uniqueKey == record.uniqueKey || QSOIdentity.isRoundedMinuteDuplicate($0.fields, fields)
+        }) {
+            let oldFields = qsoRecords[duplicateIndex].fields
+            let oldHeaders = tableHeaders
+            let mergedFields = ImportReviewAnalyzer.mergeUpdate(incoming: fields, into: oldFields)
+            guard mergedFields != oldFields else { throw QuickLogValidationError.exactDuplicate }
+            qsoRecords[duplicateIndex].fields = mergedFields
+            tableHeaders.append(contentsOf: mergedFields.keys.filter { !tableHeaders.contains($0) }.sorted())
+            do {
+                try persistCurrentWorkspace(reason: "Enriched duplicate Quick Log contact")
+            } catch {
+                qsoRecords[duplicateIndex].fields = oldFields
+                tableHeaders = oldHeaders
+                throw error
+            }
+            let enrichedRecord = qsoRecords[duplicateIndex]
+            quickLogLastSaved = enrichedRecord
+            quickLogDraft.resetForNextQSO()
+            quickLogDraft.startedAt = Date()
+            quickLogDraft.endedAt = Date()
+            quickLogLookup = nil
+            quickLogAssessment = QuickLogAssessment()
+            quickLogStatus = "Enriched existing QSO: \(enrichedRecord["CALL"])"
+            appendLog("Enriched existing QSO: \(enrichedRecord["CALL"]) · \(enrichedRecord["BAND"]) \(enrichedRecord["MODE"]).")
+            refreshAwardProgress()
+            updateMobileCompanionSnapshot()
+            return enrichedRecord
         }
 
         let preferredHeaders = [
@@ -260,8 +286,33 @@ extension AppState {
     @MainActor
     func addFieldQSO(_ record: QSORecordModel) {
         guard !isSelfContact(record.fields) else { return }
+        if let duplicateIndex = qsoRecords.firstIndex(where: {
+            $0.uniqueKey == record.uniqueKey || QSOIdentity.isRoundedMinuteDuplicate($0.fields, record.fields)
+        }) {
+            let oldFields = qsoRecords[duplicateIndex].fields
+            let oldHeaders = tableHeaders
+            let mergedFields = ImportReviewAnalyzer.mergeUpdate(incoming: record.fields, into: oldFields)
+            guard mergedFields != oldFields else { return }
+            qsoRecords[duplicateIndex].fields = mergedFields
+            tableHeaders.append(contentsOf: mergedFields.keys.filter { !tableHeaders.contains($0) }.sorted())
+            do {
+                try persistCurrentWorkspace(reason: "Enriched duplicate field QSO")
+            } catch {
+                qsoRecords[duplicateIndex].fields = oldFields
+                tableHeaders = oldHeaders
+                appendLog("Field QSO enrichment failed: \(error.localizedDescription)")
+                return
+            }
+            let enriched = qsoRecords[duplicateIndex]
+            quickLogLastSaved = enriched
+            appendLog("Field Ops: Enriched existing QSO \(enriched["CALL"]) · \(enriched["FREQ"]) MHz · \(enriched["MODE"]).")
+            refreshAwardProgress()
+            updateMobileCompanionSnapshot()
+            return
+        }
         var rec = record
         rec.index = qsoRecords.count + 1
+        tableHeaders.append(contentsOf: rec.fields.keys.filter { !tableHeaders.contains($0) }.sorted())
         qsoRecords.append(rec)
         quickLogLastSaved = rec
         persistQuickLog(rec)

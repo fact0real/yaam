@@ -127,3 +127,7 @@ Current download: `/releases/YAAM-1.37.74-macOS.zip`; corresponding source: `/re
 Binary archive: 32,861,381 bytes, SHA-256 `4be5202c1b5a3ea92a883de596a0942c858cde9a66973044e7141ffb49055de2` (matched to the signed GitHub asset).
 
 The LogBook displays recent QSOs while loading the station workspace in the background, and reads table pages from SQLite without blocking its writer. Scheduled duplicate consolidation makes a recovery point first. Statistics adds a searchable country-band matrix by continent with direct QSO and SKED actions. This remains an ad-hoc-signed, non-notarized developer preview.
+
+## Current release — 1.37.88 (238)
+
+Published December 17, 2026 as a non-notarized macOS developer preview. The current download is `/releases/YAAM-1.37.88-macOS.zip` (33,160,409 bytes, SHA-256 `84251ae0cf332b2585856c4fcf9a2eddeb5e16f37bfedd347aae6cde3919c043`). The matching source archive is `/releases/YAAM-1.37.88-source.zip`; release notes are `/updates/release-1.37.88.html`. The signed Sparkle feed is `/updates/appcast.xml`.

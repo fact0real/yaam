@@ -13,6 +13,7 @@ struct SKEDContactDiscoveryView: View {
     var stationCallsign: String = ""
     var initialContinent: String? = nil
     var initialCountryID: String? = nil
+    var initialCountryBands: [String: Set<String>]? = nil
     var initialBands: Set<String>? = nil
     let onPrepare: ([SKEDDiscoveryContact], Set<String>) -> Void
     @State private var continent = "EU"
@@ -36,6 +37,12 @@ struct SKEDContactDiscoveryView: View {
     @State private var searchTask: Task<Void, Never>?
 
     private var countries: [SKEDCountryOption] {
+        if let initialCountryBands {
+            let ids = Set(initialCountryBands.keys)
+            return SKEDEntityCatalog.entities.filter { ids.contains($0.id) }.map {
+                SKEDCountryOption(iso: $0.id, regionID: $0.region.lowercased(), serviceName: $0.name)
+            }
+        }
         if let region = SKEDEntityCatalog.regionName(for: continent.lowercased() == "sa" ? "sam" : continent.lowercased()) {
             return SKEDEntityCatalog.entities(in: region).map {
                 SKEDCountryOption(iso: $0.id, regionID: "sam", serviceName: $0.name)
@@ -45,8 +52,12 @@ struct SKEDContactDiscoveryView: View {
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
     private var targets: [SKEDCountryOption] {
-        countryHistory.targets(countries: countries.filter { country.isEmpty || $0.iso == country },
-                               bands: bands, unworkedOnly: unworkedOnly)
+        if let initialCountryBands {
+            let ids = Set(initialCountryBands.keys)
+            return countries.filter { ids.contains($0.iso) }
+        }
+        return countryHistory.targets(countries: countries.filter { country.isEmpty || $0.iso == country },
+                                      bands: bands, unworkedOnly: unworkedOnly)
     }
     private var eligibleContacts: [SKEDDiscoveryContact] {
         SKEDContactDiscovery.filtered(contacts, bands: bands, historyOnly: historyOnly, query: "")
@@ -88,7 +99,9 @@ struct SKEDContactDiscoveryView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("\(targets.count) countries · \(SKEDMailTemplate.bandPhrase(bands))")
                                     .font(.headline)
-                                Text("\(unworkedOnly ? "No logged QSO on selected bands" : "All countries") · Edit search settings")
+                Text(initialCountryBands == nil
+                     ? "\(unworkedOnly ? "No logged QSO on selected bands" : "All countries") · Edit search settings"
+                     : "Prior confirmed contacts · missing selected band confirmations")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -131,6 +144,10 @@ struct SKEDContactDiscoveryView: View {
             latestLogContacts = localContacts
             if let initialContinent { continent = initialContinent }
             if let initialBands { bands = initialBands }
+            if initialCountryBands != nil {
+                unworkedOnly = false
+                contactsPerCountry = 100
+            }
             Task { @MainActor in
                 await Task.yield()
                 country = initialCountryID.flatMap { target in countries.contains(where: { $0.iso == target }) ? target : nil } ?? ""
@@ -157,7 +174,10 @@ struct SKEDContactDiscoveryView: View {
 
     private var searchControls: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if usesLocalCatalog && continent != "SA" {
+            if initialCountryBands != nil {
+                Label("Countries are limited to entities with a confirmed contact in your log and at least one selected band without confirmation.", systemImage: "checkmark.seal")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if usesLocalCatalog && continent != "SA" {
                 Label("Country list is limited to places in your log. Load the QRZ Rank country catalog to include countries you have never worked.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -165,6 +185,7 @@ struct SKEDContactDiscoveryView: View {
                 Label("All supplied DXCC entities are available. Entities without a dedicated ranked directory use contacts from your log only.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if initialCountryBands == nil {
             Label("1  Choose your destination", systemImage: "location.circle.fill").font(.headline)
             HStack(spacing: 14) {
                 Picker("Continent", selection: $continent) {
@@ -175,24 +196,32 @@ struct SKEDContactDiscoveryView: View {
                     ForEach(countries) { Text($0.menuTitle).tag($0.iso) }
                 }
             }
-            Label("2  Choose one or more bands", systemImage: "antenna.radiowaves.left.and.right").font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 68))], spacing: 8) {
-                ForEach(SKEDMailTemplate.bands, id: \.self) { band in
-                    Button {
-                        if !bands.insert(band).inserted { bands.remove(band) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: bands.contains(band) ? "checkmark.circle.fill" : "circle")
-                            Text(band).monospacedDigit()
-                        }.frame(maxWidth: .infinity).padding(.vertical, 5)
-                    }.buttonStyle(.bordered).tint(bands.contains(band) ? .accentColor : .secondary)
-                        .accessibilityLabel("\(band), \(bands.contains(band) ? "selected" : "not selected")")
-                }
             }
-            Toggle("Only countries with no logged QSO on any selected band", isOn: $unworkedOnly)
-                .font(.callout.weight(.medium))
+            if initialCountryBands == nil {
+                Label("2  Choose one or more bands", systemImage: "antenna.radiowaves.left.and.right").font(.headline)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68))], spacing: 8) {
+                    ForEach(SKEDMailTemplate.bands, id: \.self) { band in
+                        Button {
+                            if !bands.insert(band).inserted { bands.remove(band) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: bands.contains(band) ? "checkmark.circle.fill" : "circle")
+                                Text(band).monospacedDigit()
+                            }.frame(maxWidth: .infinity).padding(.vertical, 5)
+                        }.buttonStyle(.bordered).tint(bands.contains(band) ? .accentColor : .secondary)
+                            .accessibilityLabel("\(band), \(bands.contains(band) ? "selected" : "not selected")")
+                    }
+                }
+            } else {
+                Label("Each invitation uses the selected bands still missing confirmation in that country.", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if initialCountryBands == nil {
+                Toggle("Only countries with no logged QSO on any selected band", isOn: $unworkedOnly)
+                    .font(.callout.weight(.medium))
+            }
             HStack {
-                Stepper("Up to \(contactsPerCountry) operators per country", value: $contactsPerCountry, in: 1...50)
+                Stepper("Up to \(contactsPerCountry) operators per country", value: $contactsPerCountry, in: 1...100)
                     .fixedSize().disabled(loading)
                 Spacer()
                 Text("\(targets.count) matching countries").font(.callout.bold()).foregroundStyle(Color.accentColor)
@@ -280,6 +309,10 @@ struct SKEDContactDiscoveryView: View {
                     Label(unworkedOnly ? "No logged \(SKEDMailTemplate.bandPhrase(bands)) QSO" : "\(group.availableCount) contacts with email",
                           systemImage: unworkedOnly ? "sparkles" : "person.2")
                         .font(.caption).foregroundStyle(.secondary)
+                    if let countryBands = initialCountryBands?[group.id] {
+                        Text("Invite bands: \(SKEDMailTemplate.bandPhrase(countryBands))")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
@@ -423,6 +456,9 @@ struct SKEDContactDiscoveryView: View {
                 failures = snapshot.failures
                 progress = snapshot.progress
                 countryStatuses = snapshot.countryStatuses
+                if initialCountryBands != nil {
+                    selected = Set(allSuggestions.map(\.id))
+                }
             } catch {
                 if !Task.isCancelled, generation == searchGeneration { failures = [error.localizedDescription] }
             }

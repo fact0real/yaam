@@ -8,6 +8,36 @@
 import SwiftUI
 import AppKit
 
+nonisolated private struct LocalActivityFilterInput: Sendable {
+    let qsos: [ParsedLocalQSO]
+    let selectedBand: String
+    let confirmation: String
+    let searchQuery: String
+}
+
+nonisolated private struct LocalActivityAggregate: Sendable {
+    let total: Int
+    let hours: [Int]
+    let weekdays: [Int]
+    let bands: [String: Int]
+    let countries: [String: (flag: String, count: Int, confirmed: Int)]
+    let dayHour: [Int: [Int]]
+    let bandHour: [String: [Int]]
+    let dayBand: [Int: [String: Int]]
+    let maxDayHour: Int
+    let maxBandHour: Int
+    let maxDayBand: Int
+
+    static let empty = LocalActivityAggregate(
+        total: 0,
+        hours: Array(repeating: 0, count: 24),
+        weekdays: Array(repeating: 0, count: 8),
+        bands: [:], countries: [:],
+        dayHour: [:], bandHour: [:], dayBand: [:],
+        maxDayHour: 1, maxBandHour: 1, maxDayBand: 1
+    )
+}
+
 // MARK: - Parsed QSO Model for Local Time Analytics
 struct ParsedLocalQSO: Identifiable, Sendable {
     let id: UUID
@@ -113,6 +143,7 @@ struct WeekdayDefinition: Identifiable, Hashable {
 // MARK: - Main Interactive View
 struct LocalActivityMatrixView: View {
     let records: [QSORecordModel]
+    let revision: Int
     var onShowInLog: ((QSORecordModel) -> Void)?
 
     // 11 Standard Amateur Radio Bands
@@ -133,7 +164,14 @@ struct LocalActivityMatrixView: View {
 
     // Cache parsed QSOs
     @State private var parsedQSOs: [ParsedLocalQSO] = []
+    @State private var parsedRevision = 0
+    @State private var parseRequestID: UUID?
+    @State private var filteredSnapshot: [ParsedLocalQSO] = []
+    @State private var activityAggregate = LocalActivityAggregate.empty
     @State private var isCalculating = false
+    @State private var isFiltering = false
+    @State private var isAggregating = false
+    @State private var filterWorker = LatestSnapshotWorker<String, LocalActivityFilterInput, [ParsedLocalQSO]>(debounce: .milliseconds(60))
 
     private var localTimeZone: TimeZone {
         TimeZone.current
@@ -150,27 +188,11 @@ struct LocalActivityMatrixView: View {
 
     // Filtered QSOs based on top-level filters
     private var filteredQSOs: [ParsedLocalQSO] {
-        parsedQSOs.filter { qso in
-            if selectedBandFilter != "All" && qso.band.lowercased() != selectedBandFilter.lowercased() {
-                return false
-            }
-            if confirmationFilter == "Confirmed" && !qso.isConfirmed {
-                return false
-            }
-            if confirmationFilter == "Unconfirmed" && qso.isConfirmed {
-                return false
-            }
-            if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                let query = searchQuery.trimmingCharacters(in: .whitespaces).lowercased()
-                let matchCountry = qso.country.lowercased().contains(query)
-                let matchCall = qso.callsign.lowercased().contains(query)
-                let matchBand = qso.band.lowercased().contains(query)
-                if !matchCountry && !matchCall && !matchBand {
-                    return false
-                }
-            }
-            return true
-        }
+        filteredSnapshot
+    }
+
+    private var filterRequestKey: String {
+        "\(parsedRevision)|\(selectedBandFilter)|\(confirmationFilter)|\(searchQuery.trimmingCharacters(in: .whitespaces).lowercased())"
     }
 
     // QSOs in currently selected slot (if any)
@@ -241,41 +263,26 @@ struct LocalActivityMatrixView: View {
         .onAppear {
             parseAllRecords()
         }
-        .onChange(of: records.count) { _, _ in
+        .onChange(of: revision) { _, _ in
             parseAllRecords()
+        }
+        .task(id: filterRequestKey) {
+            await refreshFilteredQSOs()
         }
     }
 
     // MARK: - Insights Header Cards
     private var insightsHeaderCards: some View {
-        let qsos = filteredQSOs
-        let totalCount = qsos.count
-
-        // 1. Peak Local Hour
-        var hourCounts = [Int: Int]()
-        for q in qsos { hourCounts[q.localHour, default: 0] += 1 }
-        let peakHour = hourCounts.max(by: { $0.value < $1.value })
-
-        // 2. Most Productive Day
-        var dayCounts = [Int: Int]()
-        for q in qsos { dayCounts[q.localWeekday, default: 0] += 1 }
-        let peakDayIdx = dayCounts.max(by: { $0.value < $1.value })?.key
+        let totalCount = activityAggregate.total
+        let peakHour = activityAggregate.hours.enumerated().max(by: { $0.element < $1.element })
+        let peakDay = activityAggregate.weekdays.enumerated().dropFirst().max(by: { $0.element < $1.element })
+        let peakDayIdx = peakDay?.offset
         let peakDayDef = WeekdayDefinition.orderedWeekdays.first(where: { $0.weekdayIndex == peakDayIdx })
-
-        // 3. Top Band
-        var bandCounts = [String: Int]()
-        for q in qsos { bandCounts[q.band, default: 0] += 1 }
-        let peakBand = bandCounts.max(by: { $0.value < $1.value })
-
-        // 4. Top Country
-        var countryCounts = [String: Int]()
-        for q in qsos {
-            if !q.country.isEmpty && q.country != "Unknown" {
-                countryCounts[q.country, default: 0] += 1
-            }
-        }
-        let peakCountry = countryCounts.max(by: { $0.value < $1.value })
-        let peakCountryFlag = peakCountry != nil ? countryToFlag(peakCountry!.key) : "🌍"
+        let peakBand = activityAggregate.bands.max(by: { $0.value < $1.value })
+        let peakCountry = activityAggregate.countries
+            .filter { !$0.key.isEmpty && $0.key != "Unknown" }
+            .max(by: { $0.value.count < $1.value.count })
+        let peakCountryFlag = peakCountry?.value.flag ?? "🌍"
 
         return LazyVGrid(
             columns: Array(repeating: GridItem(.flexible(minimum: 130), spacing: 8), count: 5),
@@ -283,16 +290,16 @@ struct LocalActivityMatrixView: View {
         ) {
             InsightCard(
                 title: "Peak Local Hour",
-                value: peakHour != nil ? String(format: "%02d:00 - %02d:00", peakHour!.key, (peakHour!.key + 1) % 24) : "N/A",
-                subtitle: peakHour != nil ? "\(peakHour!.value) QSOs (\(totalCount > 0 ? Int(Double(peakHour!.value)/Double(totalCount)*100) : 0)%)" : "No activity",
-                icon: peakHour != nil ? LocalSolarPhase.phase(forHour: peakHour!.key).icon : "clock.fill",
+                value: peakHour != nil ? String(format: "%02d:00 - %02d:00", peakHour!.offset, (peakHour!.offset + 1) % 24) : "N/A",
+                subtitle: peakHour != nil ? "\(peakHour!.element) QSOs (\(totalCount > 0 ? Int(Double(peakHour!.element)/Double(totalCount)*100) : 0)%)" : "No activity",
+                icon: peakHour != nil ? LocalSolarPhase.phase(forHour: peakHour!.offset).icon : "clock.fill",
                 color: .orange
             )
 
             InsightCard(
                 title: "Most Active Day",
                 value: peakDayDef != nil ? peakDayDef!.nameEn : "N/A",
-                subtitle: peakDayIdx != nil && dayCounts[peakDayIdx!] != nil ? "\(peakDayDef!.shortEn) · \(dayCounts[peakDayIdx!]!) QSOs" : "No activity",
+                subtitle: peakDayIdx != nil && peakDay != nil ? "\(peakDayDef!.shortEn) · \(peakDay!.element) QSOs" : "No activity",
                 icon: "calendar.badge.clock",
                 color: .blue
             )
@@ -308,7 +315,7 @@ struct LocalActivityMatrixView: View {
             InsightCard(
                 title: "Top DXCC Entity",
                 value: peakCountry != nil ? "\(peakCountryFlag) \(peakCountry!.key)" : "N/A",
-                subtitle: peakCountry != nil ? "\(peakCountry!.value) QSOs logged" : "Global DX",
+                subtitle: peakCountry != nil ? "\(peakCountry!.value.count) QSOs logged" : "Global DX",
                 icon: "globe.americas.fill",
                 color: .purple
             )
@@ -392,6 +399,12 @@ struct LocalActivityMatrixView: View {
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.3), lineWidth: 1))
             .frame(maxWidth: 200)
 
+            if isCalculating || isFiltering || isAggregating {
+                ProgressView()
+                    .controlSize(.small)
+                    .help("Updating activity matrix")
+            }
+
             Spacer()
 
             // Reset Selection Button
@@ -467,22 +480,8 @@ struct LocalActivityMatrixView: View {
 
     // MARK: - Matrix 1: Day of Week vs Local Hour (7 rows x 24 cols)
     private var dayVsHourMatrixView: some View {
-        let qsos = filteredQSOs
-
-        // Build 2D lookup: [Weekday (1..7)][Hour (0..23)] -> [ParsedLocalQSO]
-        var matrix: [Int: [Int: [ParsedLocalQSO]]] = [:]
-        var maxSlotCount = 1
-
-        for q in qsos {
-            var row = matrix[q.localWeekday] ?? [:]
-            var cell = row[q.localHour] ?? []
-            cell.append(q)
-            row[q.localHour] = cell
-            matrix[q.localWeekday] = row
-            if cell.count > maxSlotCount {
-                maxSlotCount = cell.count
-            }
-        }
+        let matrix = activityAggregate.dayHour
+        let maxSlotCount = activityAggregate.maxDayHour
 
         return VStack(alignment: .leading, spacing: 3) {
             // Hours Axis Header (00..23)
@@ -518,8 +517,8 @@ struct LocalActivityMatrixView: View {
 
             // Rows: Weekdays (Sat -> Fri)
             ForEach(WeekdayDefinition.orderedWeekdays) { day in
-                let rowData = matrix[day.weekdayIndex] ?? [:]
-                let rowTotal = rowData.values.reduce(0) { $0 + $1.count }
+                let rowData = matrix[day.weekdayIndex] ?? []
+                let rowTotal = rowData.reduce(0, +)
 
                 HStack(spacing: 3) {
                     // Row Header
@@ -542,11 +541,11 @@ struct LocalActivityMatrixView: View {
 
                     // 24 Hour Cells
                     ForEach(0..<24, id: \.self) { hour in
-                        let cellQSOs = rowData[hour] ?? []
+                        let cellCount = rowData.indices.contains(hour) ? rowData[hour] : 0
                         let isSelected = selectedSlotWeekday == day.weekdayIndex && selectedSlotHour == hour
 
                         HeatmapCell(
-                            count: cellQSOs.count,
+                            count: cellCount,
                             maxCount: maxSlotCount,
                             isSelected: isSelected,
                             width: 34,
@@ -562,7 +561,7 @@ struct LocalActivityMatrixView: View {
                                 selectedSlotBand = nil
                             }
                         }
-                        .help("\(day.nameEn) @ \(String(format: "%02d:00", hour)) Local: \(cellQSOs.count) QSOs")
+                        .help("\(day.nameEn) @ \(String(format: "%02d:00", hour)) Local: \(cellCount) QSOs")
                     }
 
                     // Row Total Badge
@@ -584,7 +583,7 @@ struct LocalActivityMatrixView: View {
                     .frame(width: 96, alignment: .leading)
 
                 ForEach(0..<24, id: \.self) { hour in
-                    let colCount = matrix.values.reduce(0) { $0 + ($1[hour]?.count ?? 0) }
+                    let colCount = activityAggregate.hours[hour]
                     Text(colCount > 0 ? "\(colCount)" : "·")
                         .font(.system(size: 9, weight: colCount > 0 ? .semibold : .regular, design: .monospaced))
                         .foregroundColor(colCount > 0 ? .accentColor : .secondary.opacity(0.4))
@@ -601,7 +600,7 @@ struct LocalActivityMatrixView: View {
                         }
                 }
 
-                Text("\(qsos.count)")
+                Text("\(activityAggregate.total)")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(.accentColor)
                     .frame(width: 44, alignment: .trailing)
@@ -613,23 +612,8 @@ struct LocalActivityMatrixView: View {
 
     // MARK: - Matrix 2: Amateur Band vs Local Hour (11 rows x 24 cols)
     private var bandVsHourMatrixView: some View {
-        let qsos = filteredQSOs
-
-        // Build 2D lookup: [Band][Hour (0..23)] -> [ParsedLocalQSO]
-        var matrix: [String: [Int: [ParsedLocalQSO]]] = [:]
-        var maxSlotCount = 1
-
-        for q in qsos {
-            let b = q.band.lowercased()
-            var row = matrix[b] ?? [:]
-            var cell = row[q.localHour] ?? []
-            cell.append(q)
-            row[q.localHour] = cell
-            matrix[b] = row
-            if cell.count > maxSlotCount {
-                maxSlotCount = cell.count
-            }
-        }
+        let matrix = activityAggregate.bandHour
+        let maxSlotCount = activityAggregate.maxBandHour
 
         return VStack(alignment: .leading, spacing: 3) {
             // Hours Axis Header
@@ -663,8 +647,8 @@ struct LocalActivityMatrixView: View {
 
             // Rows: 11 Amateur Bands
             ForEach(Self.amateur11Bands, id: \.self) { band in
-                let rowData = matrix[band.lowercased()] ?? [:]
-                let rowTotal = rowData.values.reduce(0) { $0 + $1.count }
+                let rowData = matrix[band.lowercased()] ?? []
+                let rowTotal = rowData.reduce(0, +)
 
                 HStack(spacing: 3) {
                     HStack {
@@ -686,11 +670,11 @@ struct LocalActivityMatrixView: View {
                     }
 
                     ForEach(0..<24, id: \.self) { hour in
-                        let cellQSOs = rowData[hour] ?? []
+                        let cellCount = rowData.indices.contains(hour) ? rowData[hour] : 0
                         let isSelected = selectedSlotBand?.lowercased() == band.lowercased() && selectedSlotHour == hour
 
                         HeatmapCell(
-                            count: cellQSOs.count,
+                            count: cellCount,
                             maxCount: maxSlotCount,
                             isSelected: isSelected,
                             width: 34,
@@ -706,7 +690,7 @@ struct LocalActivityMatrixView: View {
                                 selectedSlotWeekday = nil
                             }
                         }
-                        .help("\(band.uppercased()) @ \(String(format: "%02d:00", hour)) Local: \(cellQSOs.count) QSOs")
+                        .help("\(band.uppercased()) @ \(String(format: "%02d:00", hour)) Local: \(cellCount) QSOs")
                     }
 
                     Text("\(rowTotal)")
@@ -727,14 +711,14 @@ struct LocalActivityMatrixView: View {
                     .frame(width: 96, alignment: .leading)
 
                 ForEach(0..<24, id: \.self) { hour in
-                    let colCount = matrix.values.reduce(0) { $0 + ($1[hour]?.count ?? 0) }
+                    let colCount = activityAggregate.hours[hour]
                     Text(colCount > 0 ? "\(colCount)" : "·")
                         .font(.system(size: 9, weight: colCount > 0 ? .semibold : .regular, design: .monospaced))
                         .foregroundColor(colCount > 0 ? .accentColor : .secondary.opacity(0.4))
                         .frame(width: 34, alignment: .center)
                 }
 
-                Text("\(qsos.count)")
+                Text("\(activityAggregate.total)")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(.accentColor)
                     .frame(width: 44, alignment: .trailing)
@@ -746,23 +730,8 @@ struct LocalActivityMatrixView: View {
 
     // MARK: - Matrix 3: Day of Week vs Band (7 rows x 11 cols)
     private var dayVsBandMatrixView: some View {
-        let qsos = filteredQSOs
-
-        // Build 2D lookup: [Weekday][Band] -> [ParsedLocalQSO]
-        var matrix: [Int: [String: [ParsedLocalQSO]]] = [:]
-        var maxSlotCount = 1
-
-        for q in qsos {
-            let b = q.band.lowercased()
-            var row = matrix[q.localWeekday] ?? [:]
-            var cell = row[b] ?? []
-            cell.append(q)
-            row[b] = cell
-            matrix[q.localWeekday] = row
-            if cell.count > maxSlotCount {
-                maxSlotCount = cell.count
-            }
-        }
+        let matrix = activityAggregate.dayBand
+        let maxSlotCount = activityAggregate.maxDayBand
 
         return VStack(alignment: .leading, spacing: 3) {
             // Band Axis Header
@@ -791,7 +760,7 @@ struct LocalActivityMatrixView: View {
             // Rows: Weekdays
             ForEach(WeekdayDefinition.orderedWeekdays) { day in
                 let rowData = matrix[day.weekdayIndex] ?? [:]
-                let rowTotal = rowData.values.reduce(0) { $0 + $1.count }
+                let rowTotal = rowData.values.reduce(0, +)
 
                 HStack(spacing: 4) {
                     HStack(spacing: 4) {
@@ -802,11 +771,11 @@ struct LocalActivityMatrixView: View {
                     .frame(width: 96, alignment: .leading)
 
                     ForEach(Self.amateur11Bands, id: \.self) { band in
-                        let cellQSOs = rowData[band.lowercased()] ?? []
+                        let cellCount = rowData[band.lowercased()] ?? 0
                         let isSelected = selectedSlotWeekday == day.weekdayIndex && selectedSlotBand?.lowercased() == band.lowercased()
 
                         HeatmapCell(
-                            count: cellQSOs.count,
+                            count: cellCount,
                             maxCount: maxSlotCount,
                             isSelected: isSelected,
                             width: 48,
@@ -822,7 +791,7 @@ struct LocalActivityMatrixView: View {
                                 selectedSlotHour = nil
                             }
                         }
-                        .help("\(day.nameEn) on \(band.uppercased()): \(cellQSOs.count) QSOs")
+                        .help("\(day.nameEn) on \(band.uppercased()): \(cellCount) QSOs")
                     }
 
                     Text("\(rowTotal)")
@@ -843,14 +812,14 @@ struct LocalActivityMatrixView: View {
                     .frame(width: 96, alignment: .leading)
 
                 ForEach(Self.amateur11Bands, id: \.self) { band in
-                    let colCount = matrix.values.reduce(0) { $0 + ($1[band.lowercased()]?.count ?? 0) }
+                    let colCount = matrix.values.reduce(0) { $0 + ($1[band.lowercased()] ?? 0) }
                     Text(colCount > 0 ? "\(colCount)" : "·")
                         .font(.system(size: 9, weight: colCount > 0 ? .semibold : .regular, design: .monospaced))
                         .foregroundColor(colCount > 0 ? .accentColor : .secondary.opacity(0.4))
                         .frame(width: 48, alignment: .center)
                 }
 
-                Text("\(qsos.count)")
+                Text("\(activityAggregate.total)")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(.accentColor)
                     .frame(width: 44, alignment: .trailing)
@@ -910,7 +879,18 @@ struct LocalActivityMatrixView: View {
                 }
                 .padding(.horizontal, 10)
 
-                let countryRankings = computeCountryBreakdown(from: activeQSOs)
+                let hasSelectedSlot = selectedSlotHour != nil || selectedSlotWeekday != nil || selectedSlotBand != nil
+                let countryRankings = hasSelectedSlot
+                    ? computeCountryBreakdown(from: activeQSOs)
+                    : activityAggregate.countries.map { country, value in
+                        CountryRankingItem(
+                            id: country,
+                            country: country,
+                            flag: value.flag,
+                            totalQSOs: value.count,
+                            confirmedQSOs: value.confirmed
+                        )
+                    }.sorted { $0.totalQSOs > $1.totalQSOs }
 
                 if countryRankings.isEmpty {
                     VStack(spacing: 6) {
@@ -1035,6 +1015,9 @@ struct LocalActivityMatrixView: View {
     // MARK: - Parse All Records from UTC to Local Time
     private func parseAllRecords() {
         isCalculating = true
+        filteredSnapshot = []
+        let requestID = UUID()
+        parseRequestID = requestID
         let rawRecords = records
         let cal = Calendar(identifier: .gregorian)
         let utcTZ = TimeZone(secondsFromGMT: 0) ?? TimeZone.current
@@ -1084,10 +1067,100 @@ struct LocalActivityMatrixView: View {
             }
 
             DispatchQueue.main.async {
+                guard self.parseRequestID == requestID else { return }
                 self.parsedQSOs = results
+                self.parsedRevision &+= 1
                 self.isCalculating = false
             }
         }
+    }
+
+    private func refreshFilteredQSOs() async {
+        let key = filterRequestKey
+        let input = LocalActivityFilterInput(
+            qsos: parsedQSOs,
+            selectedBand: selectedBandFilter,
+            confirmation: confirmationFilter,
+            searchQuery: searchQuery.trimmingCharacters(in: .whitespaces).lowercased()
+        )
+        isFiltering = true
+        isAggregating = true
+        let result = await filterWorker.value(for: key, input: input) { input in
+            input.qsos.filter { qso in
+                if input.selectedBand != "All", qso.band.lowercased() != input.selectedBand.lowercased() {
+                    return false
+                }
+                if input.confirmation == "Confirmed", !qso.isConfirmed { return false }
+                if input.confirmation == "Unconfirmed", qso.isConfirmed { return false }
+                guard !input.searchQuery.isEmpty else { return true }
+                return qso.country.lowercased().contains(input.searchQuery)
+                    || qso.callsign.lowercased().contains(input.searchQuery)
+                    || qso.band.lowercased().contains(input.searchQuery)
+            }
+        }
+        guard !Task.isCancelled, key == filterRequestKey else { return }
+        filteredSnapshot = result?.value ?? []
+        isFiltering = false
+        let snapshot = filteredSnapshot
+        let aggregate = await Task.detached(priority: .utility) {
+            Self.aggregateActivity(for: snapshot)
+        }.value
+        guard !Task.isCancelled, key == filterRequestKey else { return }
+        activityAggregate = aggregate
+        isAggregating = false
+    }
+
+    nonisolated private static func aggregateActivity(for qsos: [ParsedLocalQSO]) -> LocalActivityAggregate {
+        var hours = Array(repeating: 0, count: 24)
+        var weekdays = Array(repeating: 0, count: 8)
+        var bands: [String: Int] = [:]
+        var countries: [String: (flag: String, count: Int, confirmed: Int)] = [:]
+        var dayHour: [Int: [Int]] = [:]
+        var bandHour: [String: [Int]] = [:]
+        var dayBand: [Int: [String: Int]] = [:]
+
+        for qso in qsos {
+            guard (0..<24).contains(qso.localHour), (1...7).contains(qso.localWeekday) else { continue }
+            let band = qso.band.lowercased()
+            hours[qso.localHour] += 1
+            weekdays[qso.localWeekday] += 1
+            bands[band, default: 0] += 1
+
+            var hourRow = dayHour[qso.localWeekday] ?? Array(repeating: 0, count: 24)
+            hourRow[qso.localHour] += 1
+            dayHour[qso.localWeekday] = hourRow
+
+            var bandHours = bandHour[band] ?? Array(repeating: 0, count: 24)
+            bandHours[qso.localHour] += 1
+            bandHour[band] = bandHours
+
+            var bandRow = dayBand[qso.localWeekday] ?? [:]
+            bandRow[band, default: 0] += 1
+            dayBand[qso.localWeekday] = bandRow
+
+            let country = qso.country.isEmpty ? "Unknown" : qso.country
+            var countryValue = countries[country] ?? (flag: qso.flag, count: 0, confirmed: 0)
+            countryValue.count += 1
+            if qso.isConfirmed { countryValue.confirmed += 1 }
+            countries[country] = countryValue
+        }
+
+        let maxDayHour = max(1, dayHour.values.flatMap { $0 }.max() ?? 0)
+        let maxBandHour = max(1, bandHour.values.flatMap { $0 }.max() ?? 0)
+        let maxDayBand = max(1, dayBand.values.flatMap { $0.values }.max() ?? 0)
+        return LocalActivityAggregate(
+            total: qsos.count,
+            hours: hours,
+            weekdays: weekdays,
+            bands: bands,
+            countries: countries,
+            dayHour: dayHour,
+            bandHour: bandHour,
+            dayBand: dayBand,
+            maxDayHour: maxDayHour,
+            maxBandHour: maxBandHour,
+            maxDayBand: maxDayBand
+        )
     }
 
     // Convert (QSO_DATE, TIME_ON) from UTC to local Date, Hour, and Weekday

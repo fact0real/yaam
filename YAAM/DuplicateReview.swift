@@ -17,6 +17,7 @@ nonisolated struct DuplicateQSOGroup: Identifiable, Sendable {
     let mode: String
     let matchDescription: String
     let mergedFieldCount: Int
+    let isAutomaticCleanupSafe: Bool
 
     var copyCount: Int { recordIDs.count }
     var removableCount: Int { max(0, copyCount - 1) }
@@ -64,11 +65,7 @@ nonisolated enum DuplicateQSOAnalyzer {
         return DuplicateReview(
             stationProfileID: stationProfileID,
             groups: groups,
-            selectedGroupIDs: Set(
-                groups
-                    .filter { $0.matchDescription == "Exact UTC match" }
-                    .map(\.id)
-            )
+            selectedGroupIDs: Set(groups.filter(\.isAutomaticCleanupSafe).map(\.id))
         )
     }
 
@@ -170,6 +167,9 @@ nonisolated enum DuplicateQSOAnalyzer {
         }.count
 
         let groupMode = copies.map { effectiveMode($0.fields) }.first(where: { !$0.isEmpty }) ?? effectiveMode(keeper.fields)
+        let automaticCleanupSafe = spread == 0 || (
+            copies.count == 2 && QSOIdentity.isRoundedMinuteDuplicate(copies[0].fields, copies[1].fields)
+        )
 
         return DuplicateQSOGroup(
             id: "\(QSOIdentity.callDateBandKey(fields: keeper.fields))|\(times.min() ?? 0)-\(times.max() ?? 0)",
@@ -182,7 +182,8 @@ nonisolated enum DuplicateQSOAnalyzer {
             band: resolvedBand(keeper.fields),
             mode: groupMode,
             matchDescription: spread == 0 ? "Exact UTC match" : "Within \(spread) seconds",
-            mergedFieldCount: mergedFieldCount
+            mergedFieldCount: mergedFieldCount,
+            isAutomaticCleanupSafe: automaticCleanupSafe
         )
     }
 
@@ -245,23 +246,24 @@ extension AppState {
     }
 
     func scheduleAutomaticDuplicateCleanup(after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        automaticDuplicateCleanupWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.automaticDuplicateCleanupWorkItem = nil
             self?.runAutomaticDuplicateCleanupIfNeeded()
         }
+        automaticDuplicateCleanupWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func runAutomaticDuplicateCleanupIfNeeded() {
         guard isMasterMode,
               let profileID = activeStationProfileID,
               loadedWorkspaceProfileID == profileID,
-              !qsoRecords.isEmpty,
-              !isLoading,
-              !isSyncingAPI,
-              !isAnalyzingDuplicates else { return }
-
-        let preferenceKey = "lastAutomaticDuplicateCleanup.\(profileID.uuidString.lowercased())"
-        if let lastRun = UserDefaults.standard.object(forKey: preferenceKey) as? Date,
-           Date().timeIntervalSince(lastRun) < automaticDuplicateCleanupInterval {
+              !qsoRecords.isEmpty else { return }
+        guard !isLoading, !isSyncingAPI, !isAnalyzingDuplicates else {
+            // Startup and sync can temporarily make the workspace unsafe to snapshot.
+            // Retry soon instead of waiting for the six-hour maintenance timer.
+            scheduleAutomaticDuplicateCleanup(after: 30)
             return
         }
 
@@ -277,7 +279,14 @@ extension AppState {
             guard self.activeStationProfileID == profileID,
                   self.loadedWorkspaceProfileID == profileID,
                   self.qsoRecordsRevision == revision,
-                  self.isMasterMode else { return }
+                  self.isMasterMode else {
+                if self.activeStationProfileID == profileID,
+                   self.loadedWorkspaceProfileID == profileID,
+                   self.isMasterMode {
+                    self.scheduleAutomaticDuplicateCleanup(after: 30)
+                }
+                return
+            }
 
             let preferenceKey = "lastAutomaticDuplicateCleanup.\(profileID.uuidString.lowercased())"
             guard !review.groups.isEmpty else {
@@ -286,7 +295,7 @@ extension AppState {
             }
 
             var fullReview = review
-            fullReview.selectedGroupIDs = Set(review.groups.map(\.id))
+            fullReview.selectedGroupIDs = Set(review.groups.filter(\.isAutomaticCleanupSafe).map(\.id))
             guard fullReview.selectedRemovalCount > 0,
                   self.createDestructiveCheckpointIfNeeded(reason: "Before scheduled duplicate QSO consolidation") else { return }
 

@@ -61,7 +61,7 @@ enum SDRControlMergeRegression {
         let roundedPair = SDRControlMergeEngine.merge(
             localRecords: [],
             incomingFields: [coarse, precise],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(roundedPair.records.count == 1)
         precondition(roundedPair.summary.added == 1)
@@ -75,7 +75,7 @@ enum SDRControlMergeRegression {
         let reverseRoundedPair = SDRControlMergeEngine.merge(
             localRecords: [],
             incomingFields: [precise, coarse],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(reverseRoundedPair.records.count == 1)
         precondition(reverseRoundedPair.records[0]["TIME_ON"] == "210514")
@@ -110,7 +110,7 @@ enum SDRControlMergeRegression {
         let cleanedExistingPairs = SDRControlMergeEngine.merge(
             localRecords: existingRoundedPairs,
             incomingFields: [],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(cleanedExistingPairs.records.count == 4)
         precondition(cleanedExistingPairs.removedDuplicates == 4)
@@ -130,7 +130,7 @@ enum SDRControlMergeRegression {
         let twoRealQSOs = SDRControlMergeEngine.merge(
             localRecords: [],
             incomingFields: [precise, anotherRealQSO],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(twoRealQSOs.records.count == 2)
 
@@ -139,7 +139,7 @@ enum SDRControlMergeRegression {
         let differentMinutes = SDRControlMergeEngine.merge(
             localRecords: [],
             incomingFields: [precise, nextMinute],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(differentMinutes.records.count == 2)
 
@@ -164,7 +164,7 @@ enum SDRControlMergeRegression {
         let enrichedMerged = SDRControlMergeEngine.merge(
             localRecords: [QSORecordModel(index: 1, fields: enrichedCoarse)],
             incomingFields: [rawIncomingSDR],
-            allowRoundedSDRMatches: true
+            allowRoundedMinuteMatches: true
         )
         precondition(enrichedMerged.records.count == 1)
         precondition(enrichedMerged.records[0]["RANK_DXCC"] == "#120")

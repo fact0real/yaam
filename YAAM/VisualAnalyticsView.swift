@@ -134,8 +134,15 @@ struct VisualAnalyticsData: Sendable {
     )
 }
 
+nonisolated private struct VisualAnalyticsInput: Sendable {
+    let records: [QSORecordModel]
+    let bandFilter: String
+    let modeFilter: String
+    let homeCoord: GeoCoordinate
+}
+
 // MARK: - Fast ADIF Date Parser (Zero Allocations in Loops)
-private enum FastADIFDateParser {
+nonisolated private enum FastADIFDateParser {
     private static let utcCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
@@ -183,6 +190,7 @@ private enum FastADIFDateParser {
 struct VisualAnalyticsView: View {
     @EnvironmentObject private var appState: AppState
     let records: [QSORecordModel]
+    let revision: Int
     let onShowInLog: (QSORecordModel) -> Void
 
     @State private var selectedTab: VisualAnalyticsTab = .rateMeter
@@ -193,6 +201,7 @@ struct VisualAnalyticsView: View {
 
     // Cached precomputed data so tab switching is instantaneous (0 ms)
     @State private var analyticsData: VisualAnalyticsData? = nil
+    @State private var analyticsWorker = LatestSnapshotWorker<String, VisualAnalyticsInput, VisualAnalyticsData>(debounce: .milliseconds(50))
 
     // Zoom & Time Window navigation for Hourly Rate & Velocity Chart
     // 0 means "All", otherwise represents visible window size in hours (e.g. 12, 24, 48, 168)
@@ -200,12 +209,13 @@ struct VisualAnalyticsView: View {
     // Offset in hours from latest data (0 = latest, positive values go back in time)
     @State private var rateWindowOffsetHours: Int = 0
 
-    init(records: [QSORecordModel], onShowInLog: @escaping (QSORecordModel) -> Void) {
+    init(records: [QSORecordModel], revision: Int, onShowInLog: @escaping (QSORecordModel) -> Void) {
         self.records = records
+        self.revision = revision
         self.onShowInLog = onShowInLog
     }
 
-    private static func bandOrder(_ band: String) -> Int {
+    nonisolated private static func bandOrder(_ band: String) -> Int {
         let order = [
             "160M": 1, "80M": 2, "60M": 3, "40M": 4, "30M": 5,
             "20M": 6, "17M": 7, "15M": 8, "12M": 9, "10M": 10,
@@ -222,23 +232,15 @@ struct VisualAnalyticsView: View {
         return GeoCoordinate(latitude: 0, longitude: 0) // Neutral map origin; configure a station profile for station calculations.
     }
 
-    private var currentData: VisualAnalyticsData {
-        if let data = analyticsData {
-            return data
-        }
-        return Self.computeAnalytics(
-            records: records,
-            bandFilter: selectedBandFilter,
-            modeFilter: selectedModeFilter,
-            homeCoord: myHomeCoord
-        )
+    private var analyticsRequestKey: String {
+        "\(revision)|\(selectedBandFilter)|\(selectedModeFilter)|\(myHomeCoord.latitude)|\(myHomeCoord.longitude)"
     }
 
     // MARK: - Body
 
     var body: some View {
-        let data = currentData
-
+        Group {
+        if let data = analyticsData {
         VStack(spacing: 12) {
             // Top Controls & Mode Switcher Bar
             WrappingControlsLayout(spacing: 12) {
@@ -280,7 +282,6 @@ struct VisualAnalyticsView: View {
                         ForEach(data.availableBands, id: \.self) { b in
                             Button(b) {
                                 selectedBandFilter = b
-                                updateAnalytics()
                             }
                         }
                     } label: {
@@ -298,7 +299,6 @@ struct VisualAnalyticsView: View {
                         ForEach(data.availableModes, id: \.self) { m in
                             Button(m) {
                                 selectedModeFilter = m
-                                updateAnalytics()
                             }
                         }
                     } label: {
@@ -374,26 +374,35 @@ struct VisualAnalyticsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .onAppear {
-            if analyticsData == nil {
-                analyticsData = currentData
-            }
+        } else {
+            ProgressView("Preparing visual analytics…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onChange(of: records.count) { _, _ in
-            updateAnalytics()
         }
-        .onChange(of: myHomeCoord) { _, _ in
-            updateAnalytics()
+        .task(id: analyticsRequestKey) {
+            await updateAnalytics()
         }
     }
 
-    private func updateAnalytics() {
-        analyticsData = Self.computeAnalytics(
+    private func updateAnalytics() async {
+        let key = analyticsRequestKey
+        analyticsData = nil
+        let input = VisualAnalyticsInput(
             records: records,
             bandFilter: selectedBandFilter,
             modeFilter: selectedModeFilter,
             homeCoord: myHomeCoord
         )
+        let result = await analyticsWorker.value(for: key, input: input) { input in
+            Self.computeAnalytics(
+                records: input.records,
+                bandFilter: input.bandFilter,
+                modeFilter: input.modeFilter,
+                homeCoord: input.homeCoord
+            )
+        }
+        guard !Task.isCancelled, key == analyticsRequestKey else { return }
+        analyticsData = result?.value
     }
 
     private func todayComparisonStrip(_ comparison: TodayActivityComparison) -> some View {
@@ -1292,7 +1301,7 @@ struct VisualAnalyticsView: View {
     // MARK: - Single-Pass High-Performance Precomputation
     // Processes 10,000+ QSOs in ~3ms without blocking the main thread
 
-    private static func computeAnalytics(
+    nonisolated private static func computeAnalytics(
         records: [QSORecordModel],
         bandFilter: String,
         modeFilter: String,

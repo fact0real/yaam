@@ -107,8 +107,19 @@ public enum DXCCDatabase {
         entry("A5", "Bhutan", "BT", "🇧🇹", "AS", 22, 41),
         entry("S2", "Bangladesh", "BD", "🇧🇩", "AS", 22, 41),
         entry("JA", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JD", "Japan", "JP", "🇯🇵", "AS", 25, 45),
         entry("JH", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JI", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JJ", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JK", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JL", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JM", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JN", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JO", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JP", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JQ", "Japan", "JP", "🇯🇵", "AS", 25, 45),
         entry("JR", "Japan", "JP", "🇯🇵", "AS", 25, 45),
+        entry("JS", "Japan", "JP", "🇯🇵", "AS", 25, 45),
         entry("JG", "Japan", "JP", "🇯🇵", "AS", 25, 45),
         entry("JE", "Japan", "JP", "🇯🇵", "AS", 25, 45),
         entry("JF", "Japan", "JP", "🇯🇵", "AS", 25, 45),
@@ -165,6 +176,18 @@ public enum DXCCDatabase {
         entry("DX", "Philippines", "PH", "🇵🇭", "OC", 27, 50),
 
         // Europe
+        // Germany's club and special-event calls use the DA–DR blocks as
+        // well as the more familiar DA–DL prefixes. Keep each block explicit
+        // so DR special-event stations resolve to Germany instead of 🌐.
+        entry("DA", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DB", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DC", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DD", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DE", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DI", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DN", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DQ", "Germany", "DE", "🇩🇪", "EU", 14, 28),
+        entry("DR", "Germany", "DE", "🇩🇪", "EU", 14, 28),
         entry("DL", "Germany", "DE", "🇩🇪", "EU", 14, 28),
         entry("DJ", "Germany", "DE", "🇩🇪", "EU", 14, 28),
         entry("DK", "Germany", "DE", "🇩🇪", "EU", 14, 28),
@@ -200,7 +223,7 @@ public enum DXCCDatabase {
         entry("EB", "Spain", "ES", "🇪🇸", "EU", 14, 37),
         entry("EC", "Spain", "ES", "🇪🇸", "EU", 14, 37),
         entry("EA6", "Balearic Islands", "ES", "🇪🇸", "EU", 14, 37),
-        entry("EA8", "Canary Islands", "ES", "🇪🇸", "AF", 33, 36),
+        entry("EA8", "Canary Islands", "ES", "🇮🇨", "AF", 33, 36),
         entry("EA9", "Ceuta & Melilla", "ES", "🇪🇸", "AF", 33, 37),
         entry("CT", "Portugal", "PT", "🇵🇹", "EU", 14, 37),
         entry("CU", "Azores", "PT", "🇵🇹", "EU", 14, 36),
@@ -522,11 +545,27 @@ public enum DXCCDatabase {
             }) {
                 return matched.entity
             }
+
+            // Some QRZ/ADIF country labels describe a known territory that
+            // is not represented as a separate entity in this prefix table.
+            // Once the canonical entity lookup misses, preserve that explicit
+            // location instead of guessing its parent from the callsign.
+            let countryFlag = countryToFlag(cleanCountry, allowCallsignFallback: false)
+            if countryFlag != "🌐" {
+                return DXCCEntityInfo(
+                    entityName: canonical,
+                    countryCode: "--",
+                    flagEmoji: countryFlag,
+                    continent: "??",
+                    cqZone: 0,
+                    ituZone: 0
+                )
+            }
         }
 
         guard !clean.isEmpty else {
             if !cleanCountry.isEmpty {
-                return DXCCEntityInfo(entityName: cleanCountry, countryCode: "--", flagEmoji: countryToFlag(cleanCountry), continent: "??", cqZone: 0, ituZone: 0)
+                return DXCCEntityInfo(entityName: cleanCountry, countryCode: "--", flagEmoji: countryToFlag(cleanCountry, allowCallsignFallback: false), continent: "??", cqZone: 0, ituZone: 0)
             }
             return DXCCEntityInfo(entityName: "Unknown", countryCode: "--", flagEmoji: "🌐", continent: "??", cqZone: 0, ituZone: 0)
         }
@@ -597,6 +636,23 @@ public enum DXCCDatabase {
                 return DXCCEntityInfo(entityName: "European Russia", countryCode: "RU", flagEmoji: "🇷🇺", continent: "EU", cqZone: 16, ituZone: 29)
             default:
                 break
+            }
+        }
+
+        // A log record may already carry a country from its ADIF/DXCC
+        // enrichment even when this lightweight prefix table does not yet
+        // include that callsign block. Keep the known country flag visible.
+        if !cleanCountry.isEmpty {
+            let flag = countryToFlag(cleanCountry, allowCallsignFallback: false)
+            if flag != "🌐" {
+                return DXCCEntityInfo(
+                    entityName: canonicalCountryName(cleanCountry),
+                    countryCode: "--",
+                    flagEmoji: flag,
+                    continent: "??",
+                    cqZone: 0,
+                    ituZone: 0
+                )
             }
         }
 

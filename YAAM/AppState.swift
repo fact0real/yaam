@@ -11,6 +11,39 @@ import AppKit
 import UniformTypeIdentifiers
 import WebKit
 
+@MainActor
+final class QRZEmailBackfillProgress: ObservableObject {
+    static let shared = QRZEmailBackfillProgress()
+    @Published private(set) var currentCallsign = ""
+
+    func setCurrentCallsign(_ callsign: String) {
+        currentCallsign = callsign
+    }
+}
+
+@MainActor
+final class QRZRankBackfillProgress: ObservableObject {
+    static let shared = QRZRankBackfillProgress()
+    @Published private(set) var status = ""
+    @Published private(set) var completed = 0
+    @Published private(set) var total = 0
+
+    func begin(total: Int, status: String) {
+        self.total = total
+        completed = 0
+        self.status = status
+    }
+
+    func update(completed: Int, status: String) {
+        self.completed = completed
+        self.status = status
+    }
+
+    func setStatus(_ status: String) {
+        self.status = status
+    }
+}
+
 enum NationalLeaderboardTab: String, CaseIterable, Identifiable {
     case headToHead = "Head-to-Head & Radar"
     case national = "National Standings"
@@ -654,7 +687,7 @@ nonisolated struct CountryStatModel: Identifiable, Sendable {
 // Note: Country and DXCC flag lookup engine is implemented in CountryFlagEngine.swift
 
 // MARK: - Filter Criteria Model
-struct FilterCriteria: Codable, Equatable, Hashable {
+struct FilterCriteria: Codable, Equatable, Hashable, Sendable {
     var useDate: Bool = false
     var startDate: Date = Date()
     var endDate: Date = Date()
@@ -700,7 +733,7 @@ struct FilterCriteria: Codable, Equatable, Hashable {
     var emailPresenceState: String = "Has Email" // "Has Email" or "No Email"
     var useNewBand: Bool = false
     
-    var isActive: Bool {
+    nonisolated var isActive: Bool {
         useDate || useBand || useMode || useCallsign || useOperator || useZone || useCountry || useQSLSent || useQSLRcvd || useConfirmation || useContinent || useNewlyConfirmed || useSentEmail || useTodayConfirmed || useOverduePending || useUnconfirmedOnly || useLotwWaiting || useEmailPresence || useNewBand
     }
     
@@ -1850,9 +1883,129 @@ class QRZWebKitScraper: NSObject, WKNavigationDelegate {
     }
 }
 
+nonisolated private func sortLogRecords(_ records: inout [QSORecordModel], key sortKey: String?, ascending: Bool) {
+    guard let sortKey else { return }
+    records.sort { r1, r2 in
+        let v1 = r1[sortKey].trimmingCharacters(in: .whitespaces)
+        let v2 = r2[sortKey].trimmingCharacters(in: .whitespaces)
+        if sortKey == "AGING" || sortKey == "APP_VIEW_AGING" {
+            let a1 = r1.qslWaitingDays ?? -1
+            let a2 = r2.qslWaitingDays ?? -1
+            guard a1 != a2 else { return false }
+            return ascending ? a1 < a2 : a1 > a2
+        } else if sortKey == "QSO_DATE" {
+            let t1 = r1["TIME_ON"].trimmingCharacters(in: .whitespaces)
+            let t2 = r2["TIME_ON"].trimmingCharacters(in: .whitespaces)
+            let first = "\(v1)\(t1)"
+            let second = "\(v2)\(t2)"
+            guard first != second else { return false }
+            return ascending ? first < second : first > second
+        } else if let d1 = Double(v1), let d2 = Double(v2) {
+            guard d1 != d2 else { return false }
+            return ascending ? d1 < d2 : d1 > d2
+        } else if sortKey == "TIME_ON" || sortKey == "TIME_OFF" {
+            guard v1 != v2 else { return false }
+            return ascending ? v1 < v2 : v1 > v2
+        } else {
+            let comparison = v1.localizedCaseInsensitiveCompare(v2)
+            guard comparison != .orderedSame else { return false }
+            return ascending ? comparison == .orderedAscending : comparison == .orderedDescending
+        }
+    }
+}
+
+nonisolated private struct LogSearchInput: Sendable {
+    let records: [QSORecordModel]
+    let query: PreparedLogSearchQuery?
+    let sortKey: String?
+    let ascending: Bool
+    let filterCriteria: FilterCriteria
+    let filterStartDate: String
+    let filterEndDate: String
+    let summary: LogbookQuickFilterSummary
+}
+
+nonisolated private struct LogSearchOutput: Sendable {
+    let records: [QSORecordModel]
+    let chronologicalOrdinals: [UUID: Int]
+    let uniqueEmailCount: Int
+}
+
+nonisolated private func matchesLogFilter(
+    _ record: QSORecordModel,
+    criteria: FilterCriteria,
+    startDate: String,
+    endDate: String,
+    summary: LogbookQuickFilterSummary
+) -> Bool {
+    if criteria.useDate {
+        let qsoDate = record["QSO_DATE"]
+        if qsoDate < startDate || qsoDate > endDate { return false }
+    }
+    if criteria.useBand && criteria.band != "All",
+       !ConfirmationOpportunityIndex.matchesBandFilter(for: record, selectedBand: criteria.band) { return false }
+    if criteria.useMode && criteria.mode != "All" {
+        let mode = record["MODE"].uppercased()
+        let submode = record["SUBMODE"].uppercased()
+        let target = criteria.mode.uppercased()
+        if mode != target && submode != target { return false }
+    }
+    if criteria.useCallsign && !criteria.callsign.isEmpty,
+       !record["CALL"].localizedCaseInsensitiveContains(criteria.callsign.trimmingCharacters(in: .whitespaces)) { return false }
+    if criteria.useOperator && !criteria.operatorStation.isEmpty {
+        let op = record["OPERATOR"].isEmpty ? record["STATION_CALLSIGN"] : record["OPERATOR"]
+        if !op.localizedCaseInsensitiveContains(criteria.operatorStation.trimmingCharacters(in: .whitespaces)) { return false }
+    }
+    if criteria.useZone && !criteria.zone.isEmpty,
+       record["CQZ"] != criteria.zone.trimmingCharacters(in: .whitespaces) { return false }
+    if criteria.useCountry && !criteria.selectedCountries.isEmpty,
+       !ConfirmationOpportunityIndex.matchesCountryFilter(for: record, selectedCountries: criteria.selectedCountries) { return false }
+    if criteria.useQSLSent {
+        let value = record["QSL_SENT"].uppercased()
+        if criteria.qslSent == "Blank" && !value.isEmpty { return false }
+        if criteria.qslSent != "Blank" && value != criteria.qslSent { return false }
+    }
+    if criteria.useQSLRcvd {
+        let value = record["QSL_RCVD"].uppercased()
+        if criteria.qslRcvd == "Blank" && !value.isEmpty { return false }
+        if criteria.qslRcvd != "Blank" && value != criteria.qslRcvd { return false }
+    }
+    if criteria.useConfirmation {
+        let wantsConfirmed = criteria.confirmationState == "Confirmed (Y)"
+        if wantsConfirmed != record.isConfirmed { return false }
+    }
+    if criteria.useContinent && !criteria.selectedContinents.isEmpty,
+       !criteria.selectedContinents.contains(record["CONT"].uppercased()) { return false }
+    if criteria.useNewlyConfirmed && !summary.newlyConfirmedRecordIDs.contains(record.id) { return false }
+    if criteria.useTodayConfirmed && !summary.todayConfirmedRecordIDs.contains(record.id) { return false }
+    if criteria.useOverduePending {
+        if record.isConfirmed || (record.qsoAgeInDays ?? 0) < 30 { return false }
+    }
+    if criteria.useUnconfirmedOnly && record.isConfirmed { return false }
+    if criteria.useSentEmail {
+        let callsign = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !summary.emailedCallsigns.contains(callsign) { return false }
+    }
+    if criteria.useLotwWaiting && (record.isLotwConfirmed || !record.isLotwSent) { return false }
+    if criteria.useEmailPresence {
+        let email = record["EMAIL"].trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasEmail = !email.isEmpty && email != "-"
+        if criteria.emailPresenceState == "Has Email" && !hasEmail { return false }
+        if criteria.emailPresenceState == "No Email" && hasEmail { return false }
+    }
+    if criteria.useNewBand && summary.confirmationOpportunityIndex.opportunity(for: record.id)?.addsCountryBandCredit != true {
+        return false
+    }
+    return true
+}
+
 // MARK: - Global Application State Manager (Workspace Architecture)
 class AppState: NSObject, ObservableObject {
     static let adifDateFormatter: DateFormatter = GregorianDate.formatter("yyyyMMdd")
+    private static let searchFilterDateFormatter = GregorianDate.formatter(
+        "yyyyMMdd",
+        timeZone: TimeZone(secondsFromGMT: 0)
+    )
 
     var currentVersion: String {
         return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.14.4"
@@ -1891,14 +2044,20 @@ class AppState: NSObject, ObservableObject {
     private var isSDRControlSyncRunning = false
     private var externalADIFSyncTimer: Timer?
     private var isExternalADIFSyncRunning = false
+    private var autoPi8LogbookSyncTimer: Timer?
+    private var autoPi8LogbookRetryTask: Task<Void, Never>?
+    private var isAutoPi8LogbookSyncRunning = false
+    @Published var autoPi8LogbookSyncStatus = (UserDefaults.standard.object(forKey: "autoPi8LogbookLastSyncDate") as? Date)
+        .map { "Last successful sync: \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Not synced yet"
     var automaticDuplicateCleanupTimer: Timer?
+    var automaticDuplicateCleanupWorkItem: DispatchWorkItem?
     private var rankHistorySyncCancellables = Set<AnyCancellable>()
     private var rankHistoryLastAttempt: Date?
     private var rankHistoryNeedsResync = false
     private var qrzEmailBackfillTimer: Timer?
     private var qrzEmailBackfillBatchNumber = 0
     private var isQRZEmailBackfillRunning = false
-    @Published private(set) var qrzEmailBackfillCurrentCallsign = ""
+    let qrzEmailBackfillProgress = QRZEmailBackfillProgress.shared
     private var hamqthSessionID: String?
     
     @Published var showEmailComposer: Bool = false
@@ -1915,11 +2074,20 @@ class AppState: NSObject, ObservableObject {
         didSet {
             rebuildEmailHistoryIndices()
             invalidateStatisticsCache()
+            emailHistoryRevision &+= 1
+            scheduleLogbookQuickFilterSummary()
         }
     }
     @Published var emailHistoryByCallsign: [String: EmailHistoryEntry] = [:]
     private(set) var emailHistoryQSLByCallsign: [String: EmailHistoryEntry] = [:]
-    @Published var newlyConfirmedRecordIDs: Set<UUID> = []
+    @Published var newlyConfirmedRecordIDs: Set<UUID> = [] {
+        didSet {
+            cachedAllNewlyConfirmedIDs = nil
+            cachedNewlyConfirmedRevision = -1
+            newlyConfirmedIDsRevision &+= 1
+            scheduleLogbookQuickFilterSummary()
+        }
+    }
     @Published var showQSLCardComposer: Bool = false
     @Published var selectedQSLCardQSO: QSORecordModel? = nil
     @Published var isSendingBatchMail: Bool = false
@@ -1989,9 +2157,7 @@ class AppState: NSObject, ObservableObject {
     private(set) var rankDailyQuota = QRZRankDailyQuota()
     private(set) var rankServerQuota: QRZRankAPIQuota?
     @Published var isDailyRankBackfillRunning: Bool = false
-    @Published var dailyRankBackfillStatus: String = ""
-    @Published var dailyRankBackfillCompleted: Int = 0
-    @Published var dailyRankBackfillTotal: Int = 0
+    let dailyRankBackfillProgress = QRZRankBackfillProgress.shared
     @Published var qrzAwardSummaries: [QRZAwardSummary] = []
     @Published var isFetchingQRZAwards: Bool = false
     @Published var qrzAwardsStatus: String = ""
@@ -2040,6 +2206,7 @@ class AppState: NSObject, ObservableObject {
             guard oldValue != searchText else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
+            scheduleSearchFiltering()
         }
     }
     @Published var logSearchMode: LogSearchMode = .quick {
@@ -2047,6 +2214,7 @@ class AppState: NSObject, ObservableObject {
             guard oldValue != logSearchMode else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
+            scheduleSearchFiltering()
         }
     }
     @Published var sortHeader: String? = "QSO_DATE" {
@@ -2054,6 +2222,7 @@ class AppState: NSObject, ObservableObject {
             guard oldValue != sortHeader else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
+            scheduleSearchFiltering()
         }
     }
     @Published var sortAscending: Bool = false {
@@ -2061,6 +2230,7 @@ class AppState: NSObject, ObservableObject {
             guard oldValue != sortAscending else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
+            scheduleSearchFiltering()
         }
     }
     
@@ -2137,6 +2307,7 @@ class AppState: NSObject, ObservableObject {
     let transceiverEmulator = NetworkTransceiverEmulatorEngine()
     let waitAndPounce = WaitAndPounceEngine.shared
     var operatorFeatureCancellables: Set<AnyCancellable> = []
+    private var amateurBandSettingsObserver: AnyCancellable?
     var cloudSyncTimer: Timer?
 
     // Unified synchronization health
@@ -2151,6 +2322,21 @@ class AppState: NSObject, ObservableObject {
     @Published private(set) var skedRecordsRevision = 0
     @Published private(set) var skedHistoryRevision = 0
     private var filteredRecordsCache: [QSORecordModel]?
+    private var searchFilterTask: Task<Void, Never>?
+    private var searchFilterGeneration: UInt64 = 0
+    private var searchFilterRequestedKey: String?
+    private var completedSearchKey: String?
+    private var completedSearchOutput: LogSearchOutput?
+    @Published private(set) var isFilteringLogRecords = false
+    private let searchFilterWorker = LatestSnapshotWorker<String, LogSearchInput, LogSearchOutput>(debounce: .milliseconds(80))
+    @Published private(set) var logbookQuickFilterSummary = LogbookQuickFilterSummary.empty
+    private let logbookQuickFilterWorker = LatestSnapshotWorker<String, LogbookQuickFilterSummaryInput, LogbookQuickFilterSummary>(debounce: .milliseconds(60))
+    private var logbookQuickFilterTask: Task<Void, Never>?
+    private var logbookQuickFilterRequestedKey: String?
+    private var logbookQuickFilterCompletedKey: String?
+    private var emailHistoryRevision: UInt64 = 0
+    private var newlyConfirmedIDsRevision: UInt64 = 0
+    private var amateurBandSettingsRevision: UInt64 = 0
     private var filteredChronologicalOrdinals: [UUID: Int] = [:]
     private var availableCountriesCache: [String]?
     private var confirmationOpportunityIndexCache: ConfirmationOpportunityIndex?
@@ -2188,14 +2374,19 @@ class AppState: NSObject, ObservableObject {
             }
             qsoRecordsRevision &+= 1
             filteredRecordsCache = nil
+            scheduleSearchFiltering()
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
             scheduleAvailableCountriesRefresh()
             confirmationOpportunityIndexCache = nil
+            scheduleLogbookQuickFilterSummary()
             cachedTodayConfirmedRecords = nil
             cachedTodayConfirmedIDs = nil
             cachedAllNewlyConfirmedIDs = nil
             invalidateStatisticsCache()
             refreshQSLGraylist()
+            if isMasterMode, loadedWorkspaceProfileID != nil {
+                scheduleAutomaticDuplicateCleanup(after: 10)
+            }
         }
     }
     @Published var recentLogFiles: [URL] = []
@@ -2213,6 +2404,7 @@ class AppState: NSObject, ObservableObject {
             guard oldValue != filterCriteria else { return }
             filteredRecordsCache = nil
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
+            scheduleSearchFiltering()
         }
     }
     @Published var showFilterSheet: Bool = false
@@ -2238,6 +2430,7 @@ class AppState: NSObject, ObservableObject {
         loadEmailHistory()
         configureExternalADIFAutoSync()
         configureSDRControlPeriodicSync()
+        configureAutoPi8LogbookSync()
         configureQRZEmailBackfillTimer()
         configureAutomaticDuplicateCleanup()
         loadSyncCenterState()
@@ -2249,6 +2442,16 @@ class AppState: NSObject, ObservableObject {
         loadDXpeditionCache()
         loadQRZAwardsCache()
         configureOperatorFeatureBridges()
+        amateurBandSettingsObserver = NotificationCenter.default
+            .publisher(for: .amateurBandsConfigurationDidChange)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.amateurBandSettingsRevision &+= 1
+                    self.confirmationOpportunityIndexCache = nil
+                    self.scheduleLogbookQuickFilterSummary()
+                }
+            }
         DispatchQueue.main.async {
             CredentialVault.prewarm()
             CredentialVault.migrateLegacyCredentials()
@@ -2305,7 +2508,10 @@ class AppState: NSObject, ObservableObject {
 
     func warmStatisticsCacheIfNeeded() {
         statisticsWarmupTask?.cancel()
-        guard !qsoRecords.isEmpty else { return }
+        // The statistics snapshot walks the full log several times. Keep it off
+        // the normal Station/Log Table path and compute it only when requested.
+        // StatisticsView also requests a snapshot directly when it appears.
+        guard !qsoRecords.isEmpty, selectedTab == 6 else { return }
         statisticsWarmupTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
@@ -2344,6 +2550,7 @@ class AppState: NSObject, ObservableObject {
             availableCountriesCache = []
             return
         }
+        availableCountriesCache = nil
         let snapshot = qsoRecords
         availableCountriesTask = Task.detached(priority: .utility) { [weak self] in
             guard !Task.isCancelled else { return }
@@ -2359,21 +2566,88 @@ class AppState: NSObject, ObservableObject {
     }
 
     var availableCountries: [String] {
-        if let availableCountriesCache { return availableCountriesCache }
-        let countries = Set(qsoRecords.map { ConfirmationOpportunityIndex.countryFilterLabel(for: $0) })
-        let result = Array(countries).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        availableCountriesCache = result
-        return result
+        availableCountriesCache ?? []
     }
 
     var confirmationOpportunityIndex: ConfirmationOpportunityIndex {
         if let confirmationOpportunityIndexCache {
             return confirmationOpportunityIndexCache
         }
+        scheduleLogbookQuickFilterSummary()
+        return LogbookQuickFilterSummary.empty.confirmationOpportunityIndex
+    }
 
-        let index = ConfirmationOpportunityIndex(records: qsoRecords)
-        confirmationOpportunityIndexCache = index
-        return index
+    var quickFilterSummary: LogbookQuickFilterSummary {
+        scheduleLogbookQuickFilterSummary()
+        return logbookQuickFilterCompletedKey == currentQuickFilterSummaryKey
+            ? logbookQuickFilterSummary
+            : .empty
+    }
+
+    private var currentQuickFilterSummaryKey: String {
+        let now = Date()
+        let localDay = Self.adifDateFormatter.string(from: now)
+        let utcDay = Self.todayUTCFormatter.string(from: now)
+        return "\(qsoRecordsRevision)|\(emailHistoryRevision)|\(newlyConfirmedIDsRevision)|\(amateurBandSettingsRevision)|\(localDay)_\(utcDay)"
+    }
+
+    private func scheduleLogbookQuickFilterSummary() {
+        let key = currentQuickFilterSummaryKey
+        guard logbookQuickFilterCompletedKey != key,
+              logbookQuickFilterRequestedKey != key else { return }
+
+        if qsoRecords.isEmpty {
+            logbookQuickFilterTask?.cancel()
+            logbookQuickFilterWorker.invalidate()
+            logbookQuickFilterRequestedKey = key
+            logbookQuickFilterCompletedKey = key
+            logbookQuickFilterSummary = .empty
+            confirmationOpportunityIndexCache = LogbookQuickFilterSummary.empty.confirmationOpportunityIndex
+            cachedAllNewlyConfirmedIDs = []
+            cachedNewlyConfirmedRevision = qsoRecordsRevision
+            cachedTodayConfirmedRecords = []
+            cachedTodayConfirmedIDs = []
+            cachedTodayConfirmedRevision = qsoRecordsRevision
+            cachedTodayConfirmedDay = "\(Self.adifDateFormatter.string(from: Date()))_\(Self.todayUTCFormatter.string(from: Date()))"
+            filteredRecordsCache = nil
+            return
+        }
+
+        logbookQuickFilterRequestedKey = key
+        let now = Date()
+        let todayLocal = Self.adifDateFormatter.string(from: now)
+        let todayUTC = Self.todayUTCFormatter.string(from: now)
+        let input = LogbookQuickFilterSummaryInput(
+            records: qsoRecords,
+            confirmationOpportunityIndex: confirmationOpportunityIndexCache,
+            newlyConfirmedRecordIDs: newlyConfirmedRecordIDs,
+            emailedCallsigns: Set(emailHistoryByCallsign.keys),
+            qslEmailCallsigns: Set(emailHistoryQSLByCallsign.keys),
+            todayLocal: todayLocal,
+            todayUTC: todayUTC,
+            newConfirmationCutoff: Self.adifDateFormatter.string(from: now.addingTimeInterval(-14 * 86400)),
+            newConfirmationFutureLimit: Self.adifDateFormatter.string(from: now.addingTimeInterval(86400))
+        )
+        logbookQuickFilterTask?.cancel()
+        logbookQuickFilterTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.logbookQuickFilterWorker.value(for: key, input: input) { input in
+                LogbookQuickFilterSummary.make(input: input)
+            }
+            guard !Task.isCancelled, self.currentQuickFilterSummaryKey == key,
+                  let result else { return }
+            self.logbookQuickFilterSummary = result.value
+            self.logbookQuickFilterCompletedKey = key
+            self.confirmationOpportunityIndexCache = result.value.confirmationOpportunityIndex
+            self.cachedAllNewlyConfirmedIDs = result.value.newlyConfirmedRecordIDs
+            self.cachedNewlyConfirmedRevision = self.qsoRecordsRevision
+            self.cachedTodayConfirmedRecords = result.value.todayConfirmedRecords
+            self.cachedTodayConfirmedIDs = Set(result.value.todayConfirmedRecords.map(\.id))
+            self.cachedTodayConfirmedRevision = self.qsoRecordsRevision
+            self.cachedTodayConfirmedDay = "\(todayLocal)_\(todayUTC)"
+            self.filteredRecordsCache = nil
+            self.scheduleSearchFiltering()
+        }
     }
 
     var activeModesCount: Int {
@@ -2527,6 +2801,14 @@ class AppState: NSObject, ObservableObject {
 
     var filteredRecords: [QSORecordModel] {
         if let filteredRecordsCache { return filteredRecordsCache }
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterCriteria.isActive {
+            scheduleSearchFiltering()
+            let key = currentSearchKey
+            guard completedSearchKey == key, let completedSearchOutput else { return [] }
+            filteredChronologicalOrdinals = completedSearchOutput.chronologicalOrdinals
+            filteredRecordsCache = completedSearchOutput.records
+            return completedSearchOutput.records
+        }
         var records = qsoRecords
         
         if filterCriteria.isActive {
@@ -2615,13 +2897,6 @@ class AppState: NSObject, ObservableObject {
             }
         }
         
-        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let preparedQuery = PreparedLogSearchQuery(query: searchText, mode: logSearchMode)
-            records = records.filter { record in
-                preparedQuery.matches(record.searchDocument)
-            }
-        }
-
         if filterCriteria.isActive {
             let chronologicalRecords = records.sorted { lhs, rhs in
                 let left = "\(lhs["QSO_DATE"])\(lhs["TIME_ON"])"
@@ -2636,54 +2911,135 @@ class AppState: NSObject, ObservableObject {
             filteredChronologicalOrdinals.removeAll(keepingCapacity: true)
         }
         
-        if let sortKey = sortHeader {
-            records.sort { (r1: QSORecordModel, r2: QSORecordModel) -> Bool in
-                let v1 = r1[sortKey].trimmingCharacters(in: .whitespaces)
-                let v2 = r2[sortKey].trimmingCharacters(in: .whitespaces)
-
-                if sortKey == "AGING" || sortKey == "APP_VIEW_AGING" {
-                    let a1 = r1.qslWaitingDays ?? -1
-                    let a2 = r2.qslWaitingDays ?? -1
-                    guard a1 != a2 else { return false }
-                    return sortAscending ? a1 < a2 : a1 > a2
-                } else if sortKey == "QSO_DATE" {
-                    let t1 = r1["TIME_ON"].trimmingCharacters(in: .whitespaces)
-                    let t2 = r2["TIME_ON"].trimmingCharacters(in: .whitespaces)
-                    let first = "\(v1)\(t1)"
-                    let second = "\(v2)\(t2)"
-                    guard first != second else { return false }
-                    return sortAscending ? first < second : first > second
-                } else if let d1 = Double(v1), let d2 = Double(v2) {
-                    guard d1 != d2 else { return false }
-                    return sortAscending ? d1 < d2 : d1 > d2
-                } else if sortKey == "TIME_ON" || sortKey == "TIME_OFF" {
-                    guard v1 != v2 else { return false }
-                    return sortAscending ? v1 < v2 : v1 > v2
-                } else {
-                    let comparison = v1.localizedCaseInsensitiveCompare(v2)
-                    guard comparison != .orderedSame else { return false }
-                    return sortAscending ? comparison == .orderedAscending : comparison == .orderedDescending
-                }
-            }
+        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sortLogRecords(&records, key: sortHeader, ascending: sortAscending)
         }
 
         filteredRecordsCache = records
         return records
     }
 
-    var filteredUniqueEmailCount: Int {
-        let records = filterCriteria.isActive ? filteredRecords : qsoRecords
-        var seen = Set<String>()
-        var count = 0
-        for r in records {
-            let call = r["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            let email = r["EMAIL"].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !call.isEmpty && email.contains("@") && email.contains(".") && !seen.contains(call) {
-                seen.insert(call)
-                count += 1
-            }
+    @Published private var searchResultsRevision = 0
+
+    private var searchDependsOnQuickFilterSummary: Bool {
+        filterCriteria.useNewlyConfirmed || filterCriteria.useTodayConfirmed
+            || filterCriteria.useSentEmail || filterCriteria.useNewBand
+    }
+
+    private var currentSearchKey: String {
+        let summaryKey = searchDependsOnQuickFilterSummary ? currentQuickFilterSummaryKey : ""
+        return "\(qsoRecordsRevision)|\(logSearchMode.rawValue)|\(sortHeader ?? "")|\(sortAscending)|\(filterCriteria.hashValue)|\(summaryKey)|\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    private func scheduleSearchFiltering() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty || filterCriteria.isActive else {
+            searchFilterGeneration &+= 1
+            searchFilterRequestedKey = nil
+            searchFilterTask?.cancel()
+            searchFilterTask = nil
+            searchFilterWorker.invalidate()
+            completedSearchKey = nil
+            completedSearchOutput = nil
+            if isFilteringLogRecords { isFilteringLogRecords = false }
+            return
         }
-        return count
+        let key = currentSearchKey
+        if searchDependsOnQuickFilterSummary, logbookQuickFilterCompletedKey != currentQuickFilterSummaryKey {
+            scheduleLogbookQuickFilterSummary()
+            searchFilterGeneration &+= 1
+            searchFilterRequestedKey = nil
+            searchFilterTask?.cancel()
+            searchFilterTask = nil
+            if isFilteringLogRecords { isFilteringLogRecords = false }
+            return
+        }
+        guard completedSearchKey != key else {
+            searchFilterRequestedKey = nil
+            if isFilteringLogRecords { isFilteringLogRecords = false }
+            return
+        }
+        // `filteredRecords` is read from SwiftUI body evaluation. Keep repeated reads
+        // for the same in-flight query from publishing state and restarting the work.
+        guard searchFilterRequestedKey != key else { return }
+
+        searchFilterGeneration &+= 1
+        let generation = searchFilterGeneration
+        searchFilterRequestedKey = key
+        if !isFilteringLogRecords { isFilteringLogRecords = true }
+        searchFilterTask?.cancel()
+        let input = LogSearchInput(
+            records: qsoRecords,
+            query: query.isEmpty ? nil : PreparedLogSearchQuery(query: query, mode: logSearchMode),
+            sortKey: sortHeader,
+            ascending: sortAscending,
+            filterCriteria: filterCriteria,
+            filterStartDate: Self.searchFilterDateFormatter.string(from: filterCriteria.startDate),
+            filterEndDate: Self.searchFilterDateFormatter.string(from: filterCriteria.endDate),
+            summary: logbookQuickFilterCompletedKey == currentQuickFilterSummaryKey
+                ? logbookQuickFilterSummary
+                : .empty
+        )
+        searchFilterTask = Task { [weak self] in
+            let result = await self?.searchFilterWorker.value(for: key, input: input) { input in
+                var matches = input.records.filter { record in
+                    (input.query?.matches(record.searchDocument) ?? true)
+                        && matchesLogFilter(
+                            record,
+                            criteria: input.filterCriteria,
+                            startDate: input.filterStartDate,
+                            endDate: input.filterEndDate,
+                            summary: input.summary
+                        )
+                }
+                var chronologicalOrdinals: [UUID: Int] = [:]
+                if input.filterCriteria.isActive {
+                    let chronological = matches.sorted { lhs, rhs in
+                        let left = "\(lhs["QSO_DATE"])\(lhs["TIME_ON"])"
+                        let right = "\(rhs["QSO_DATE"])\(rhs["TIME_ON"])"
+                        if left != right { return left > right }
+                        return lhs.index > rhs.index
+                    }
+                    chronologicalOrdinals = Dictionary(
+                        uniqueKeysWithValues: chronological.enumerated().map { ($0.element.id, $0.offset + 1) }
+                    )
+                }
+                sortLogRecords(&matches, key: input.sortKey, ascending: input.ascending)
+                var emailCallsigns = Set<String>()
+                for record in matches {
+                    let callsign = record["CALL"].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let email = record["EMAIL"].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !callsign.isEmpty && email.contains("@") && email.contains(".") {
+                        emailCallsigns.insert(callsign)
+                    }
+                }
+                return LogSearchOutput(
+                    records: matches,
+                    chronologicalOrdinals: chronologicalOrdinals,
+                    uniqueEmailCount: emailCallsigns.count
+                )
+            }
+            guard let self, self.searchFilterGeneration == generation,
+                  self.currentSearchKey == key else { return }
+            self.searchFilterRequestedKey = nil
+            guard !Task.isCancelled, let result, result.key == key else {
+                if self.isFilteringLogRecords { self.isFilteringLogRecords = false }
+                return
+            }
+            self.completedSearchKey = key
+            self.completedSearchOutput = result.value
+            self.filteredRecordsCache = nil
+            if self.isFilteringLogRecords { self.isFilteringLogRecords = false }
+            self.searchResultsRevision &+= 1
+        }
+    }
+
+    var filteredUniqueEmailCount: Int {
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterCriteria.isActive {
+            guard completedSearchKey == currentSearchKey else { return 0 }
+            return completedSearchOutput?.uniqueEmailCount ?? 0
+        }
+        return quickFilterSummary.uniqueEmailCount
     }
 
     func filteredChronologicalOrdinal(for recordID: UUID) -> Int? {
@@ -4217,12 +4573,12 @@ class AppState: NSObject, ObservableObject {
 
             let startingRevision = qsoRecordsRevision
             let localRecords = qsoRecords
-            let allowRoundedSDRMatches = sourceName == "SDR-Control"
+            let allowRoundedMinuteMatches = sourceName == "SDR-Control" || sourceName == "ADIF"
             let result = await Task.detached(priority: .userInitiated) {
                 SDRControlMergeEngine.merge(
                     localRecords: localRecords,
                     incomingFields: incomingFields,
-                    allowRoundedSDRMatches: allowRoundedSDRMatches
+                    allowRoundedMinuteMatches: allowRoundedMinuteMatches
                 )
             }.value
 
@@ -4646,6 +5002,107 @@ class AppState: NSObject, ObservableObject {
         timer.tolerance = min(30, max(2, interval * 0.05))
         RunLoop.main.add(timer, forMode: .common)
         externalADIFSyncTimer = timer
+    }
+
+    func configureAutoPi8LogbookSync() {
+        autoPi8LogbookSyncTimer?.invalidate()
+        autoPi8LogbookSyncTimer = nil
+        autoPi8LogbookRetryTask?.cancel()
+        autoPi8LogbookRetryTask = nil
+        guard UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else { return }
+
+        let storedMinutes = UserDefaults.standard.double(forKey: "autoPi8LogbookSyncIntervalMinutes")
+        let intervalMinutes = min(max(storedMinutes > 0 ? storedMinutes : 30, 5), 1440)
+        let interval = intervalMinutes * 60
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.syncAutoPi8Logbook(isAutomatic: true)
+            }
+        }
+        timer.tolerance = min(60, max(5, interval * 0.05))
+        RunLoop.main.add(timer, forMode: .common)
+        autoPi8LogbookSyncTimer = timer
+    }
+
+    func syncAutoPi8Logbook(isAutomatic: Bool = false) {
+        guard !isAutoPi8LogbookSyncRunning else { return }
+        guard !isLoading, !isSyncingAPI, !isExternalADIFSyncRunning, !isSDRControlSyncRunning else {
+            if isAutomatic {
+                autoPi8LogbookSyncStatus = "AutoPi8 sync waiting for another log or confirmation sync"
+                scheduleAutoPi8LogbookRetry()
+            } else {
+                autoPi8LogbookSyncStatus = "Another log or confirmation sync is running"
+            }
+            return
+        }
+
+        let username = CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubUsername)
+        let password = CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubPassword)
+        guard !username.isEmpty, !password.isEmpty else {
+            autoPi8LogbookSyncStatus = "Save AutoPi8 Hub login details in Settings"
+            return
+        }
+
+        let serverURL = UserDefaults.standard.string(forKey: "autoPi8HubURL") ?? "https://autopi8.asis.sh"
+        isAutoPi8LogbookSyncRunning = true
+        autoPi8LogbookSyncStatus = "Downloading AutoPi8 ADIF…"
+        appendLog("AutoPi8 Hub log sync started.")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await AutoPi8LogbookClient.downloadADIF(
+                    baseURL: serverURL,
+                    username: username,
+                    password: password
+                )
+                guard String(data: data, encoding: .utf8)?.localizedCaseInsensitiveContains("<EOR>") == true else {
+                    self.isAutoPi8LogbookSyncRunning = false
+                    self.autoPi8LogbookSyncStatus = "AutoPi8 log is empty; nothing to import"
+                    self.appendLog("AutoPi8 Hub sync completed; the remote ADIF log contains no QSOs.")
+                    return
+                }
+
+                let sourceURL = try await Task.detached(priority: .utility) { () throws -> URL in
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("autopi8-hub-\(UUID().uuidString).adi")
+                    try data.write(to: url, options: .atomic)
+                    return url
+                }.value
+                self.mergeADIFIntoMaster(from: sourceURL) { result in
+                    try? FileManager.default.removeItem(at: sourceURL)
+                    self.isAutoPi8LogbookSyncRunning = false
+                    switch result {
+                    case .success(let summary):
+                        let completedAt = Date()
+                        UserDefaults.standard.set(completedAt, forKey: "autoPi8LogbookLastSyncDate")
+                        self.autoPi8LogbookSyncStatus = "Synced \(completedAt.formatted(date: .abbreviated, time: .shortened)): \(summary.added) added, \(summary.updated) updated"
+                    case .failure(let error):
+                        self.autoPi8LogbookSyncStatus = "Sync failed: \(error.localizedDescription)"
+                    }
+                }
+            } catch {
+                self.isAutoPi8LogbookSyncRunning = false
+                self.autoPi8LogbookSyncStatus = "Sync failed: \(error.localizedDescription)"
+                self.appendLog("AutoPi8 Hub sync failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func scheduleAutoPi8LogbookRetry() {
+        guard autoPi8LogbookRetryTask == nil else { return }
+        autoPi8LogbookRetryTask = Task { @MainActor [weak self] in
+            defer { self?.autoPi8LogbookRetryTask = nil }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self else { return }
+                guard UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else { return }
+                if !self.isLoading, !self.isSyncingAPI, !self.isExternalADIFSyncRunning, !self.isSDRControlSyncRunning {
+                    self.syncAutoPi8Logbook(isAutomatic: true)
+                    return
+                }
+            }
+        }
     }
 
     func configureSDRControlAutoSync() {
@@ -5208,7 +5665,9 @@ class AppState: NSObject, ObservableObject {
         isEnriching = false
         isDailyRankBackfillRunning = false
         if wasDailyRankBackfill {
-            dailyRankBackfillStatus = "Stopped after \(dailyRankBackfillCompleted) of \(dailyRankBackfillTotal) callsigns."
+            let status = "Stopped after \(dailyRankBackfillProgress.completed) of \(dailyRankBackfillProgress.total) callsigns."
+            dailyRankBackfillProgress.setStatus(status)
+            rankServiceStatus = status
         }
         autoSaveActiveWorkspace()
         appendLog("🛑 Enrichment process stopped by user. Saved completed results.")
@@ -5397,7 +5856,9 @@ class AppState: NSObject, ObservableObject {
 
         let credentials = rankServiceCredentials()
         guard credentials.isConfigured else {
-            dailyRankBackfillStatus = "Add a QRZ Rank API token in Settings first."
+            let status = "Add a QRZ Rank API token in Settings first."
+            dailyRankBackfillProgress.setStatus(status)
+            rankServiceStatus = status
             alertTitle = "QRZ Rank API Token Required"
             alertMessage = "Daily Rank Backfill uses the personal token generated in your QRZ Rank user panel. Save it in Settings > Rank Service, then try again."
             showAlert = true
@@ -5416,8 +5877,9 @@ class AppState: NSObject, ObservableObject {
             value: { record, field in record[field] }
         )
         guard !callsigns.isEmpty else {
-            dailyRankBackfillStatus = "No unchecked callsigns with missing QRZ rankings remain for today."
-            rankServiceStatus = dailyRankBackfillStatus
+            let status = "No unchecked callsigns with missing QRZ rankings remain for today."
+            dailyRankBackfillProgress.setStatus(status)
+            rankServiceStatus = status
             if propagatedRows > 0 {
                 objectWillChange.send()
                 autoSaveActiveWorkspace()
@@ -5445,10 +5907,9 @@ class AppState: NSObject, ObservableObject {
 
         isEnriching = true
         isDailyRankBackfillRunning = true
-        dailyRankBackfillCompleted = 0
-        dailyRankBackfillTotal = callsigns.count
-        dailyRankBackfillStatus = "Checking allowance for batch of \(callsigns.count) callsign(s)..."
-        rankServiceStatus = dailyRankBackfillStatus
+        let initialStatus = "Checking allowance for batch of \(callsigns.count) callsign(s)..."
+        dailyRankBackfillProgress.begin(total: callsigns.count, status: initialStatus)
+        rankServiceStatus = initialStatus
         appendLog("QRZ Rank daily backfill: processing batch of \(callsigns.count) callsign(s)...")
 
         enrichmentTask = Task { @MainActor in
@@ -5461,17 +5922,19 @@ class AppState: NSObject, ObservableObject {
                 self.isEnriching = false
                 self.isDailyRankBackfillRunning = false
                 self.enrichmentTask = nil
-                self.dailyRankBackfillStatus = "Daily rank backfill could not start: \(failure.localizedDescription)"
-                self.rankServiceStatus = self.dailyRankBackfillStatus
-                self.appendLog("QRZ Rank daily backfill: \(self.dailyRankBackfillStatus)")
+                let status = "Daily rank backfill could not start: \(failure.localizedDescription)"
+                self.dailyRankBackfillProgress.setStatus(status)
+                self.rankServiceStatus = status
+                self.appendLog("QRZ Rank daily backfill: \(status)")
                 return
             } catch {
                 self.isEnriching = false
                 self.isDailyRankBackfillRunning = false
                 self.enrichmentTask = nil
-                self.dailyRankBackfillStatus = "Daily rank backfill could not start: \(error.localizedDescription)"
-                self.rankServiceStatus = self.dailyRankBackfillStatus
-                self.appendLog("QRZ Rank daily backfill: \(self.dailyRankBackfillStatus)")
+                let status = "Daily rank backfill could not start: \(error.localizedDescription)"
+                self.dailyRankBackfillProgress.setStatus(status)
+                self.rankServiceStatus = status
+                self.appendLog("QRZ Rank daily backfill: \(status)")
                 return
             }
 
@@ -5479,14 +5942,16 @@ class AppState: NSObject, ObservableObject {
                 self.isEnriching = false
                 self.isDailyRankBackfillRunning = false
                 self.enrichmentTask = nil
-                self.dailyRankBackfillStatus = self.rankQuotaExhaustedMessage(quota)
-                self.rankServiceStatus = self.dailyRankBackfillStatus
-                self.appendLog("QRZ Rank daily backfill did not start: \(self.dailyRankBackfillStatus)")
+                let status = self.rankQuotaExhaustedMessage(quota)
+                self.dailyRankBackfillProgress.setStatus(status)
+                self.rankServiceStatus = status
+                self.appendLog("QRZ Rank daily backfill did not start: \(status)")
                 return
             }
 
-            self.dailyRankBackfillStatus = "Batch of \(callsigns.count) started (\(self.rankQuotaAvailabilityDescription))."
-            self.rankServiceStatus = self.dailyRankBackfillStatus
+            let startedStatus = "Batch of \(callsigns.count) started (\(self.rankQuotaAvailabilityDescription))."
+            self.dailyRankBackfillProgress.setStatus(startedStatus)
+            self.rankServiceStatus = startedStatus
             var successfulCallsigns = 0
             var unavailableCallsigns = 0
             var consecutiveTransientFailures = 0
@@ -5554,9 +6019,8 @@ class AppState: NSObject, ObservableObject {
 
                 let completed = offset + 1
                 if completed.isMultiple(of: 5) || completed == callsigns.count || stoppingFailure != nil {
-                    self.dailyRankBackfillCompleted = completed
-                    self.dailyRankBackfillStatus = "\(completed)/\(callsigns.count) checked (\(successfulCallsigns) saved)"
-                    self.rankServiceStatus = self.dailyRankBackfillStatus
+                    let status = "\(completed)/\(callsigns.count) checked (\(successfulCallsigns) saved)"
+                    self.dailyRankBackfillProgress.update(completed: completed, status: status)
                 }
 
                 if stoppingFailure != nil { break }
@@ -5574,21 +6038,23 @@ class AppState: NSObject, ObservableObject {
             self.isDailyRankBackfillRunning = false
             self.enrichmentTask = nil
 
+            let finalStatus: String
             if wasCancelled {
-                self.dailyRankBackfillStatus = "Stopped after \(self.dailyRankBackfillCompleted) of \(callsigns.count) callsigns. Completed results were saved."
+                finalStatus = "Stopped after \(self.dailyRankBackfillProgress.completed) of \(callsigns.count) callsigns. Completed results were saved."
             } else if let stoppingFailure {
-                self.dailyRankBackfillStatus = "Paused after \(self.dailyRankBackfillCompleted) callsigns: \(stoppingFailure.localizedDescription)"
+                finalStatus = "Paused after \(self.dailyRankBackfillProgress.completed) callsigns: \(stoppingFailure.localizedDescription)"
             } else {
                 let remainingPending = self.dailyRankBackfillCandidateCount
                 if remainingPending > 0 {
-                    self.dailyRankBackfillStatus = "Batch done: \(successfulCallsigns) saved (\(remainingPending) more pending)."
+                    finalStatus = "Batch done: \(successfulCallsigns) saved (\(remainingPending) more pending)."
                 } else {
-                    self.dailyRankBackfillStatus = "Rank backfill complete: all callsigns checked!"
+                    finalStatus = "Rank backfill complete: all callsigns checked!"
                 }
                 self.playActivitySound(.success)
             }
-            self.rankServiceStatus = self.dailyRankBackfillStatus
-            self.appendLog("QRZ Rank daily backfill: \(self.dailyRankBackfillStatus)")
+            self.dailyRankBackfillProgress.setStatus(finalStatus)
+            self.rankServiceStatus = finalStatus
+            self.appendLog("QRZ Rank daily backfill: \(finalStatus)")
         }
     }
 
@@ -5703,7 +6169,7 @@ class AppState: NSObject, ObservableObject {
         isQRZEmailBackfillRunning = true
         defer {
             isQRZEmailBackfillRunning = false
-            qrzEmailBackfillCurrentCallsign = ""
+            qrzEmailBackfillProgress.setCurrentCallsign("")
         }
 
         for header in ["NAME", "EMAIL", "QRZ_URL", "APP_YAAM_ENRICHED", "APP_YAAM_EMAIL_CHECKED"] where !tableHeaders.contains(header) {
@@ -5738,7 +6204,7 @@ class AppState: NSObject, ObservableObject {
         for (offset, callsign) in callsigns.enumerated() {
             if Task.isCancelled { break }
 
-            qrzEmailBackfillCurrentCallsign = callsign
+            qrzEmailBackfillProgress.setCurrentCallsign(callsign)
             detailLines.append("[\(offset + 1)/\(callsigns.count)] \(callsign): checking")
             let contact = await fetchContactInfo(
                 for: callsign,
@@ -7826,43 +8292,7 @@ class AppState: NSObject, ObservableObject {
 
     // MARK: - Newly Confirmed Management
     var allNewlyConfirmedRecordIDs: Set<UUID> {
-        if cachedNewlyConfirmedRevision == qsoRecordsRevision,
-           let cached = cachedAllNewlyConfirmedIDs {
-            return cached
-        }
-
-        var ids = newlyConfirmedRecordIDs
-        let now = Date()
-        let cutoff = now.addingTimeInterval(-14 * 86400)
-        let cutoffStr = Self.adifDateFormatter.string(from: cutoff)
-        let futureLimitStr = Self.adifDateFormatter.string(from: now.addingTimeInterval(86400))
-
-        let dateFields = [
-            "APP_QRZLOG_QSLDATE", "QRZLOG_QSLRDATE", "APP_QRZLOG_QSLRDATE",
-            "LOTW_QSLRDATE", "APP_LOTW_QSLRDATE", "EQSL_QSLRDATE",
-            "APP_EQSL_QSLRDATE", "QSLRDATE"
-        ]
-
-        for record in qsoRecords {
-            if ids.contains(record.id) { continue }
-            if record["APP_YAAM_NEW_CONFIRMED"] == "Y" {
-                ids.insert(record.id)
-                continue
-            }
-            for field in dateFields {
-                if let val = record.fields[field]?.trimmingCharacters(in: .whitespacesAndNewlines), val.count >= 8 {
-                    let dStr = String(val.prefix(8))
-                    if dStr >= cutoffStr && dStr <= futureLimitStr {
-                        ids.insert(record.id)
-                        break
-                    }
-                }
-            }
-        }
-
-        cachedAllNewlyConfirmedIDs = ids
-        cachedNewlyConfirmedRevision = qsoRecordsRevision
-        return ids
+        return quickFilterSummary.newlyConfirmedRecordIDs.union(newlyConfirmedRecordIDs)
     }
 
     func isNewlyConfirmed(recordID: UUID) -> Bool {
@@ -7908,8 +8338,7 @@ class AppState: NSObject, ObservableObject {
     }
 
     var newBandCount: Int {
-        let index = confirmationOpportunityIndex
-        return qsoRecords.filter { index.opportunity(for: $0.id)?.addsCountryBandCredit == true }.count
+        quickFilterSummary.newBandCount
     }
 
     // MARK: - Today's Confirmed QSOs
@@ -7940,21 +8369,7 @@ class AppState: NSObject, ObservableObject {
     }
 
     var todayConfirmedRecordIDs: Set<UUID> {
-        let now = Date()
-        let todayLocal = Self.adifDateFormatter.string(from: now)
-        let todayUTC = Self.todayUTCFormatter.string(from: now)
-        let cacheKey = "\(todayLocal)_\(todayUTC)"
-
-        if cachedTodayConfirmedRevision == qsoRecordsRevision,
-           cachedTodayConfirmedDay == cacheKey,
-           let cached = cachedTodayConfirmedIDs {
-            return cached
-        }
-
-        let filtered = todayConfirmedRecords
-        let ids = Set(filtered.map(\.id))
-        cachedTodayConfirmedIDs = ids
-        return ids
+        quickFilterSummary.todayConfirmedRecordIDs
     }
 
     func isTodayConfirmed(recordID: UUID) -> Bool {
@@ -7966,29 +8381,11 @@ class AppState: NSObject, ObservableObject {
     }
 
     var todayConfirmedCount: Int {
-        todayConfirmedRecords.count
+        quickFilterSummary.todayConfirmedCount
     }
 
     var todayConfirmedRecords: [QSORecordModel] {
-        let now = Date()
-        let todayLocal = Self.adifDateFormatter.string(from: now)
-        let todayUTC = Self.todayUTCFormatter.string(from: now)
-        let cacheKey = "\(todayLocal)_\(todayUTC)"
-
-        if cachedTodayConfirmedRevision == qsoRecordsRevision,
-           cachedTodayConfirmedDay == cacheKey,
-           let cached = cachedTodayConfirmedRecords {
-            return cached
-        }
-
-        let filtered = qsoRecords.filter { isTodayConfirmed(record: $0, todayLocal: todayLocal, todayUTC: todayUTC) }
-            .sorted { ($0["TIME_ON"], $0["QSO_DATE"]) > ($1["TIME_ON"], $1["QSO_DATE"]) }
-
-        cachedTodayConfirmedRecords = filtered
-        cachedTodayConfirmedRevision = qsoRecordsRevision
-        cachedTodayConfirmedDay = cacheKey
-        cachedTodayConfirmedIDs = Set(filtered.map(\.id))
-        return filtered
+        quickFilterSummary.todayConfirmedRecords
     }
 
     func isQSLSent(record: QSORecordModel) -> Bool {
@@ -8017,11 +8414,11 @@ class AppState: NSObject, ObservableObject {
     }
 
     var todayConfirmedUnsentCount: Int {
-        todayConfirmedRecords.filter { !isQSLSent(record: $0) }.count
+        quickFilterSummary.todayConfirmedUnsentCount
     }
 
     var todayConfirmedReadyUnsentCount: Int {
-        todayConfirmedRecords.filter { !isQSLSent(record: $0) && !$0["EMAIL"].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        quickFilterSummary.todayConfirmedReadyUnsentCount
     }
 
     var todayConfirmedBatchCandidates: [QSORecordModel] {

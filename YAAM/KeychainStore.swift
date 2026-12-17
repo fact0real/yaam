@@ -13,6 +13,8 @@ import LocalAuthentication
 import Security
 
 enum SecureCredential: String, CaseIterable {
+    case autoPi8HubUsername = "autopi8.hub.username"
+    case autoPi8HubPassword = "autopi8.hub.password"
     case qrzPassword = "qrz.password"
     case qrzAPIKey = "qrz.api-key"
     case lotwPassword = "lotw.password"

@@ -20,7 +20,26 @@ extension AppState {
             fields.removeValue(forKey: "MY_LAT"); fields.removeValue(forKey: "MY_LON")
         }
         guard !isSelfContact(fields) else { return false }
-        if qsoRecords.contains(where: { QSOIdentity.exactKey(fields: $0.fields) == QSOIdentity.exactKey(fields: fields) }) { return true }
+        if let existingIndex = qsoRecords.firstIndex(where: {
+            QSOIdentity.exactKey(fields: $0.fields) == QSOIdentity.exactKey(fields: fields) ||
+            QSOIdentity.isRoundedMinuteDuplicate($0.fields, fields)
+        }) {
+            let previousFields = qsoRecords[existingIndex].fields
+            let previousHeaders = tableHeaders
+            let mergedFields = ImportReviewAnalyzer.mergeUpdate(incoming: fields, into: previousFields)
+            guard mergedFields != previousFields else { return true }
+            qsoRecords[existingIndex].fields = mergedFields
+            tableHeaders.append(contentsOf: mergedFields.keys.filter { !tableHeaders.contains($0) }.sorted())
+            do {
+                try persistCurrentWorkspace(reason: "Enriched duplicate \(completion.protocolName) contact")
+            } catch {
+                qsoRecords[existingIndex].fields = previousFields
+                tableHeaders = previousHeaders
+                appendLog("Digital contact enrichment could not be saved: \(error.localizedDescription)")
+                return false
+            }
+            return true
+        }
         let record = QSORecordModel(index: qsoRecords.count + 1, fields: fields)
         let oldRecords = qsoRecords, oldHeaders = tableHeaders
         qsoRecords.append(record)

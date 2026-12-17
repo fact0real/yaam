@@ -4,6 +4,31 @@ nonisolated struct SKEDDirectoryRequest: Equatable, Sendable {
     let countryID: String
     let continent: String
     let band: String
+    let countryIDs: [String]
+    let bandsByCountry: [String: Set<String>]
+
+    init(countryID: String, continent: String, band: String) {
+        self.countryID = countryID
+        self.continent = continent
+        self.band = band
+        countryIDs = []
+        bandsByCountry = [:]
+    }
+
+    init(countryBands: [String: Set<String>], continent: String) {
+        let normalized = countryBands.reduce(into: [String: Set<String>]()) { result, item in
+            let country = item.key.lowercased()
+            let bands = Set(item.value.map { $0.lowercased() })
+            if !country.isEmpty && !bands.isEmpty { result[country] = bands }
+        }
+        countryIDs = normalized.keys.sorted()
+        bandsByCountry = normalized
+        countryID = countryIDs.first ?? ""
+        self.continent = continent
+        band = SKEDMailTemplate.ordered(normalized.values.reduce(into: Set<String>()) { $0.formUnion($1) }).first ?? ""
+    }
+
+    var isCountryBandBatch: Bool { !countryIDs.isEmpty }
 }
 
 /// Band history describes observed contacts, never a promise of present availability.
