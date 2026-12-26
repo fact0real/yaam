@@ -88,10 +88,13 @@ nonisolated struct UnconfirmedCountryStatModel: Identifiable, Sendable {
     let latestQSODate: Date?
     let latestQSODateString: String
     let daysAgo: Int?
+    let earliestQSODateString: String
+    let earliestDaysAgo: Int?
     let callsigns: [String]
     let contactPreviews: [UnconfirmedQSOContactPreview]
     let emailsSentCount: Int
     let lastEmailDate: Date?
+    let earliestContactOrderKey: String?
 
     init(
         id: UUID = UUID(),
@@ -100,10 +103,13 @@ nonisolated struct UnconfirmedCountryStatModel: Identifiable, Sendable {
         latestQSODate: Date? = nil,
         latestQSODateString: String = "",
         daysAgo: Int? = nil,
+        earliestQSODateString: String = "",
+        earliestDaysAgo: Int? = nil,
         callsigns: [String] = [],
         contactPreviews: [UnconfirmedQSOContactPreview] = [],
         emailsSentCount: Int = 0,
-        lastEmailDate: Date? = nil
+        lastEmailDate: Date? = nil,
+        earliestContactOrderKey: String? = nil
     ) {
         self.id = id
         self.country = country
@@ -111,10 +117,13 @@ nonisolated struct UnconfirmedCountryStatModel: Identifiable, Sendable {
         self.latestQSODate = latestQSODate
         self.latestQSODateString = latestQSODateString
         self.daysAgo = daysAgo
+        self.earliestQSODateString = earliestQSODateString
+        self.earliestDaysAgo = earliestDaysAgo
         self.callsigns = callsigns
         self.contactPreviews = contactPreviews
         self.emailsSentCount = emailsSentCount
         self.lastEmailDate = lastEmailDate
+        self.earliestContactOrderKey = earliestContactOrderKey
     }
 }
 
@@ -135,6 +144,16 @@ nonisolated struct UnconfirmedQSOContactPreview: Identifiable, Sendable {
     let emailAddress: String
     let emailLookupChecked: Bool
     let emailHistory: [UnconfirmedEmailHistoryPreview]
+
+    var chronologicalOrderKey: String? {
+        let normalizedDate = date.filter(\.isNumber)
+        guard normalizedDate.count == 8 else { return nil }
+        let timeDigits = String(time.filter(\.isNumber).prefix(6))
+        let normalizedTime = timeDigits.count >= 4
+            ? timeDigits.padding(toLength: 6, withPad: "0", startingAt: timeDigits.count)
+            : timeDigits.padding(toLength: 6, withPad: "0", startingAt: 0)
+        return normalizedDate + normalizedTime
+    }
 
     init(record: QSORecordModel, band: String, emailHistory: [UnconfirmedEmailHistoryPreview] = []) {
         func firstValue(_ keys: [String]) -> String {
@@ -2046,7 +2065,9 @@ class AppState: NSObject, ObservableObject {
     private var isExternalADIFSyncRunning = false
     private var autoPi8LogbookSyncTimer: Timer?
     private var autoPi8LogbookRetryTask: Task<Void, Never>?
-    private var isAutoPi8LogbookSyncRunning = false
+    private var autoPi8LogbookRetryTaskID: UUID?
+    private(set) var isAutoPi8LogbookSyncRunning = false
+    private var autoPi8ManualSyncRequested = false
     @Published var autoPi8LogbookSyncStatus = (UserDefaults.standard.object(forKey: "autoPi8LogbookLastSyncDate") as? Date)
         .map { "Last successful sync: \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Not synced yet"
     var automaticDuplicateCleanupTimer: Timer?
@@ -4384,7 +4405,7 @@ class AppState: NSObject, ObservableObject {
             )))
             return
         }
-        guard !isLoading, !isSyncingAPI, !isExternalADIFSyncRunning else {
+        guard !isLoading, !isSyncingAPI, !isExternalADIFSyncRunning, !isAutoPi8LogbookSyncRunning else {
             completion?(.failure(NSError(
                 domain: "YAAM.SDRControl",
                 code: 4,
@@ -4796,6 +4817,13 @@ class AppState: NSObject, ObservableObject {
     }
 
     func loadGuestLog(from url: URL) {
+        guard !isAutoPi8LogbookSyncRunning else {
+            showNativeAlert(
+                title: "AutoPi8 Sync In Progress",
+                message: "Wait for the AutoPi8 Hub sync to finish before opening another log."
+            )
+            return
+        }
         isLoading = true
         appendLog("Opening Guest Log: \(url.lastPathComponent)...")
 
@@ -5009,7 +5037,11 @@ class AppState: NSObject, ObservableObject {
         autoPi8LogbookSyncTimer = nil
         autoPi8LogbookRetryTask?.cancel()
         autoPi8LogbookRetryTask = nil
-        guard UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else { return }
+        autoPi8LogbookRetryTaskID = nil
+        guard UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else {
+            if autoPi8ManualSyncRequested { scheduleAutoPi8LogbookRetry() }
+            return
+        }
 
         let storedMinutes = UserDefaults.standard.double(forKey: "autoPi8LogbookSyncIntervalMinutes")
         let intervalMinutes = min(max(storedMinutes > 0 ? storedMinutes : 30, 5), 1440)
@@ -5022,51 +5054,70 @@ class AppState: NSObject, ObservableObject {
         timer.tolerance = min(60, max(5, interval * 0.05))
         RunLoop.main.add(timer, forMode: .common)
         autoPi8LogbookSyncTimer = timer
+        if autoPi8ManualSyncRequested { scheduleAutoPi8LogbookRetry() }
     }
 
     func syncAutoPi8Logbook(isAutomatic: Bool = false) {
         guard !isAutoPi8LogbookSyncRunning else { return }
-        guard !isLoading, !isSyncingAPI, !isExternalADIFSyncRunning, !isSDRControlSyncRunning else {
+        let blockers = autoPi8LogbookSyncBlockers
+        guard blockers.isEmpty else {
             if isAutomatic {
-                autoPi8LogbookSyncStatus = "AutoPi8 sync waiting for another log or confirmation sync"
+                autoPi8LogbookSyncStatus = "AutoPi8 sync waiting for \(blockers.joined(separator: ", "))"
                 scheduleAutoPi8LogbookRetry()
             } else {
-                autoPi8LogbookSyncStatus = "Another log or confirmation sync is running"
+                autoPi8ManualSyncRequested = true
+                autoPi8LogbookSyncStatus = "Manual AutoPi8 sync waiting for \(blockers.joined(separator: ", "))"
+                scheduleAutoPi8LogbookRetry()
             }
             return
         }
 
-        let username = CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubUsername)
-        let password = CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubPassword)
-        guard !username.isEmpty, !password.isEmpty else {
-            autoPi8LogbookSyncStatus = "Save AutoPi8 Hub login details in Settings"
+        guard CredentialVault.isVaultSessionUnlocked else {
+            autoPi8LogbookSyncStatus = CredentialVault.accessFailureMessage ?? "The credential vault is locked. Unlock it in Settings > Data Safety & Backups."
+            return
+        }
+        let token = CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubAPIToken)
+        let username = token.isEmpty ? CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubUsername) : ""
+        let password = token.isEmpty ? CredentialVault.valueIfAvailableWithoutPrompt(for: .autoPi8HubPassword) : ""
+        guard !token.isEmpty || (!username.isEmpty && !password.isEmpty) else {
+            autoPi8LogbookSyncStatus = CredentialVault.accessFailureMessage ?? "Save an AutoPi8 API token or Hub login in Settings"
             return
         }
 
         let serverURL = UserDefaults.standard.string(forKey: "autoPi8HubURL") ?? "https://autopi8.asis.sh"
         isAutoPi8LogbookSyncRunning = true
-        autoPi8LogbookSyncStatus = "Downloading AutoPi8 ADIF…"
+        autoPi8ManualSyncRequested = false
+        let usesToken = !token.isEmpty
+        autoPi8LogbookSyncStatus = usesToken ? "Downloading AutoPi8 changes…" : "Downloading AutoPi8 ADIF with saved login…"
         appendLog("AutoPi8 Hub log sync started.")
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let data = try await AutoPi8LogbookClient.downloadADIF(
-                    baseURL: serverURL,
-                    username: username,
-                    password: password
-                )
-                guard String(data: data, encoding: .utf8)?.localizedCaseInsensitiveContains("<EOR>") == true else {
+                let cursorKey = "autoPi8LogbookChangeCursor"
+                let batch: AutoPi8ChangeBatch
+                if usesToken {
+                    batch = try await AutoPi8LogbookClient.fetchChanges(
+                        baseURL: serverURL, token: token,
+                        cursor: UserDefaults.standard.string(forKey: cursorKey))
+                } else {
+                    let adif = try await AutoPi8LegacyLogbookClient.downloadADIF(
+                        baseURL: serverURL, username: username, password: password)
+                    let hasContacts = String(data: adif, encoding: .utf8)?.localizedCaseInsensitiveContains("<EOR>") == true
+                    batch = AutoPi8ChangeBatch(adif: adif, nextCursor: nil,
+                                               changeCount: hasContacts ? 1 : 0, pageCount: 1)
+                }
+                guard batch.changeCount > 0 else {
+                    if usesToken { UserDefaults.standard.set(batch.nextCursor, forKey: cursorKey) }
                     self.isAutoPi8LogbookSyncRunning = false
-                    self.autoPi8LogbookSyncStatus = "AutoPi8 log is empty; nothing to import"
-                    self.appendLog("AutoPi8 Hub sync completed; the remote ADIF log contains no QSOs.")
+                    self.autoPi8LogbookSyncStatus = usesToken ? "AutoPi8 is up to date (\(batch.pageCount) page(s))" : "AutoPi8 log is empty; nothing to import"
                     return
                 }
 
                 let sourceURL = try await Task.detached(priority: .utility) { () throws -> URL in
                     let url = FileManager.default.temporaryDirectory
                         .appendingPathComponent("autopi8-hub-\(UUID().uuidString).adi")
-                    try data.write(to: url, options: .atomic)
+                    try batch.adif.write(to: url, options: .atomic)
                     return url
                 }.value
                 self.mergeADIFIntoMaster(from: sourceURL) { result in
@@ -5074,9 +5125,11 @@ class AppState: NSObject, ObservableObject {
                     self.isAutoPi8LogbookSyncRunning = false
                     switch result {
                     case .success(let summary):
+                        if usesToken { UserDefaults.standard.set(batch.nextCursor, forKey: cursorKey) }
                         let completedAt = Date()
                         UserDefaults.standard.set(completedAt, forKey: "autoPi8LogbookLastSyncDate")
-                        self.autoPi8LogbookSyncStatus = "Synced \(completedAt.formatted(date: .abbreviated, time: .shortened)): \(summary.added) added, \(summary.updated) updated"
+                        let source = usesToken ? "\(batch.pageCount) page(s)" : "saved Hub login"
+                        self.autoPi8LogbookSyncStatus = "Synced \(completedAt.formatted(date: .abbreviated, time: .shortened)): \(summary.added) added, \(summary.updated) updated (\(source))"
                     case .failure(let error):
                         self.autoPi8LogbookSyncStatus = "Sync failed: \(error.localizedDescription)"
                     }
@@ -5091,18 +5144,49 @@ class AppState: NSObject, ObservableObject {
 
     private func scheduleAutoPi8LogbookRetry() {
         guard autoPi8LogbookRetryTask == nil else { return }
+        let taskID = UUID()
+        autoPi8LogbookRetryTaskID = taskID
         autoPi8LogbookRetryTask = Task { @MainActor [weak self] in
-            defer { self?.autoPi8LogbookRetryTask = nil }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
-                guard !Task.isCancelled, let self else { return }
-                guard UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else { return }
-                if !self.isLoading, !self.isSyncingAPI, !self.isExternalADIFSyncRunning, !self.isSDRControlSyncRunning {
-                    self.syncAutoPi8Logbook(isAutomatic: true)
-                    return
+            defer {
+                if self?.autoPi8LogbookRetryTaskID == taskID {
+                    self?.autoPi8LogbookRetryTask = nil
+                    self?.autoPi8LogbookRetryTaskID = nil
                 }
             }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                let manualRequestPending = self.autoPi8ManualSyncRequested
+                guard manualRequestPending || UserDefaults.standard.bool(forKey: "autoPi8LogbookSyncEnabled") else { return }
+                let blockers = self.autoPi8LogbookSyncBlockers
+                guard blockers.isEmpty else {
+                    if manualRequestPending {
+                        self.autoPi8LogbookSyncStatus = "Manual AutoPi8 sync waiting for \(blockers.joined(separator: ", "))"
+                    }
+                    continue
+                }
+                if manualRequestPending {
+                    self.autoPi8ManualSyncRequested = false
+                    self.syncAutoPi8Logbook(isAutomatic: false)
+                } else {
+                    self.syncAutoPi8Logbook(isAutomatic: true)
+                }
+                return
+            }
         }
+    }
+
+    private var autoPi8LogbookSyncBlockers: [String] {
+        var blockers: [String] = []
+        if isLoading { blockers.append("a log load or save") }
+        if isSyncingAPI { blockers.append("a LoTW or QRZ confirmation sync") }
+        if isExternalADIFSyncRunning { blockers.append("an External ADIF import") }
+        if isSDRControlSyncRunning { blockers.append("an SDR-Control import") }
+        if isUnifiedSyncRunning { blockers.append("the scheduled log sync") }
+        if QSLSyncEngine.shared.isSyncing { blockers.append("Sync All") }
+        if isProcessingQSLQueue { blockers.append("the QSL upload queue") }
+        if isCloudSyncRunning { blockers.append("a cloud log sync") }
+        return blockers
     }
 
     func configureSDRControlAutoSync() {
@@ -5121,7 +5205,7 @@ class AppState: NSObject, ObservableObject {
             )))
             return
         }
-        guard !isLoading, !isSyncingAPI, !isSDRControlSyncRunning else {
+        guard !isLoading, !isSyncingAPI, !isSDRControlSyncRunning, !isAutoPi8LogbookSyncRunning else {
             completion?(.failure(NSError(
                 domain: "YAAM.ExternalADIF",
                 code: 2,
@@ -5584,6 +5668,12 @@ class AppState: NSObject, ObservableObject {
     }
 
     private func fetchAndManageCloudLogbook() {
+        guard !isAutoPi8LogbookSyncRunning else {
+            alertTitle = "AutoPi8 Sync In Progress"
+            alertMessage = "Wait for the AutoPi8 Hub sync to finish before downloading another log."
+            showAlert = true
+            return
+        }
         let lotwUser = UserDefaults.standard.string(forKey: "lotwUsername")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lotwPass = CredentialVault.value(for: .lotwPassword)
         
@@ -8687,7 +8777,7 @@ class AppState: NSObject, ObservableObject {
             return
         }
 
-        guard !isSyncingAPI else {
+        guard !isSyncingAPI, !isAutoPi8LogbookSyncRunning else {
             appendLog("Confirmation sync skipped: another confirmation sync is already running.")
             completion?(ConfirmationSyncSummary())
             return
@@ -9017,12 +9107,13 @@ class AppState: NSObject, ObservableObject {
             guard createDestructiveCheckpointIfNeeded(reason: "Before deleting QSO records") else { return }
             let recordNum = qsoRecords[idx].index
             let call = qsoRecords[idx]["CALL"]
-            qsoRecords.remove(at: idx)
-            selectedRecordIDs.remove(id)
-            
-            for i in 0..<qsoRecords.count {
-                qsoRecords[i].index = i + 1
+            var updatedRecords = qsoRecords
+            updatedRecords.remove(at: idx)
+            for i in updatedRecords.indices {
+                updatedRecords[i].index = i + 1
             }
+            qsoRecords = updatedRecords
+            selectedRecordIDs.remove(id)
             appendLog("Deleted QSO record #\(recordNum) (\(call)).")
             autoSaveActiveWorkspace(
                 allowEmptyReplacement: qsoRecords.isEmpty,
@@ -9053,26 +9144,28 @@ class AppState: NSObject, ObservableObject {
     @discardableResult
     func populateMissingGridSquaresFromCoordinates() -> Int {
         var updatedCount = 0
+        var updatedRecords = qsoRecords
 
-        for index in qsoRecords.indices {
-            let existingGrid = qsoRecords[index]["GRIDSQUARE"].trimmingCharacters(in: .whitespacesAndNewlines)
-            let alternateGrid = qsoRecords[index]["GRID"].trimmingCharacters(in: .whitespacesAndNewlines)
+        for index in updatedRecords.indices {
+            let existingGrid = updatedRecords[index]["GRIDSQUARE"].trimmingCharacters(in: .whitespacesAndNewlines)
+            let alternateGrid = updatedRecords[index]["GRID"].trimmingCharacters(in: .whitespacesAndNewlines)
             if GridLocator.fourCharacterGrid(from: existingGrid) != nil ||
                 GridLocator.fourCharacterGrid(from: alternateGrid) != nil {
                 continue
             }
 
-            let latitude = firstCoordinateValue(in: qsoRecords[index], keys: ["LAT", "LATITUDE"])
-            let longitude = firstCoordinateValue(in: qsoRecords[index], keys: ["LON", "LONG", "LONGITUDE"])
+            let latitude = firstCoordinateValue(in: updatedRecords[index], keys: ["LAT", "LATITUDE"])
+            let longitude = firstCoordinateValue(in: updatedRecords[index], keys: ["LON", "LONG", "LONGITUDE"])
             guard let grid = GridLocator.fourCharacterGrid(latitude: latitude, longitude: longitude) else {
                 continue
             }
 
-            qsoRecords[index].fields["GRIDSQUARE"] = grid
+            updatedRecords[index].fields["GRIDSQUARE"] = grid
             updatedCount += 1
         }
 
         guard updatedCount > 0 else { return 0 }
+        qsoRecords = updatedRecords
         if !tableHeaders.contains("GRIDSQUARE") {
             if let countryIndex = tableHeaders.firstIndex(of: "COUNTRY") {
                 tableHeaders.insert("GRIDSQUARE", at: countryIndex + 1)
@@ -9097,9 +9190,11 @@ class AppState: NSObject, ObservableObject {
     func deleteColumn(header: String) {
         guard createDestructiveCheckpointIfNeeded(reason: "Before deleting column \(header)") else { return }
         tableHeaders.removeAll(where: { $0 == header })
-        for i in 0..<qsoRecords.count {
-            qsoRecords[i].fields.removeValue(forKey: header)
+        var updatedRecords = qsoRecords
+        for i in updatedRecords.indices {
+            updatedRecords[i].fields.removeValue(forKey: header)
         }
+        qsoRecords = updatedRecords
         appendLog("Removed column '\(header)' from log structure.")
         autoSaveActiveWorkspace()
     }

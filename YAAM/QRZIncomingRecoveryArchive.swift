@@ -41,6 +41,16 @@ nonisolated struct QRZIncomingRecoveryArchive: Codable, Equatable, Sendable {
     var lastReturnedKeys: Set<String> = []
     var refreshedAt: Date?
 
+    /// The archive is retained for recovery after QRZ removes a request. Automated receipt checks must
+    /// use only the subset QRZ returned on the latest successful Incoming refresh.
+    var currentRequests: [QRZIncomingConfirmation] {
+        requests.filter { lastReturnedKeys.contains($0.recoveryKey) }
+    }
+
+    func isCurrentlyReturned(_ request: QRZIncomingConfirmation) -> Bool {
+        lastReturnedKeys.contains(request.recoveryKey)
+    }
+
     static func linkedKeys(_ fields: [String: String]) -> Set<String> {
         var keys = Set<String>()
         if let data = fields["APP_YAAM_INCOMING_REQUESTS"]?.data(using: .utf8),

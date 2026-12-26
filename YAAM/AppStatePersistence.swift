@@ -278,6 +278,10 @@ extension AppState {
     }
 
     func prepareImportReview(from url: URL) {
+        guard !isAutoPi8LogbookSyncRunning else {
+            presentPersistenceError(LogbookDatabaseError.unavailable("AutoPi8 Hub sync is updating the log. Try the import again when it finishes."))
+            return
+        }
         if !isMasterMode {
             loadMasterLogbook()
         }
@@ -350,6 +354,10 @@ extension AppState {
 
     func commitPendingImport() {
         guard !isLoading else { return }
+        guard !isAutoPi8LogbookSyncRunning else {
+            presentPersistenceError(LogbookDatabaseError.unavailable("AutoPi8 Hub sync is updating the log. Try the import again when it finishes."))
+            return
+        }
         guard let review = pendingImportReview else { return }
         guard let destinationProfileID = review.destinationProfileID,
               destinationProfileID == activeStationProfileID else {

@@ -73,7 +73,16 @@ struct CATChunkStopRegression {
         let radios = [
             Radio(name: "TX-500", setConnected: { tx500.isConnected = $0 }, send: { tx500.sendMorse($0, wpm: $1) },
                   stop: { tx500.stopMorse() }, disconnect: { tx500.disconnect() }),
-            Radio(name: "FX-4CR", setConnected: { fx4cr.isConnected = $0 }, send: { fx4cr.sendMorse($0, wpm: $1) },
+            Radio(name: "FX-4CR", setConnected: { connected in
+                if connected {
+                    // Bluetooth does not require the USB RTS-release handshake. Run connect's state setup
+                    // against the failing stand-in port, then mark only the simulated CAT link connected.
+                    fx4cr.connect(port: "/dev/stand-in", type: .bluetooth)
+                    fx4cr.isConnected = true
+                } else {
+                    fx4cr.isConnected = false
+                }
+            }, send: { fx4cr.sendMorse($0, wpm: $1) },
                   stop: { fx4cr.stopMorse() }, disconnect: { fx4cr.disconnect() }),
         ]
         for radio in radios {

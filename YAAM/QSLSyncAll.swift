@@ -354,7 +354,7 @@ nonisolated enum UploadStationPolicy {
 }
 
 nonisolated enum QSLSyncAll {
-    static let incomingRecoveryProviders: Set<QSLProvider> = [.lotw, .qrz, .clubLog]
+    static let incomingRecoveryProviders: Set<QSLProvider> = [.lotw, .qrz, .eqsl, .clubLog]
 
     /// The services whose upload credentials are set: the fields QSLHubClient checks before it uploads. LoTW also
     /// needs a station location and the TQSL program (`tqslFound`), as the Zero-Click daemon already asks.

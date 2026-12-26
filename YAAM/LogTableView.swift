@@ -89,6 +89,120 @@ fileprivate enum LogTableLayout {
     }
 }
 
+private struct DuplicateQSOView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let record: QSORecordModel
+    let onDuplicate: (String, String, String) async -> (Bool, String)
+
+    @State private var qsoDate: Date
+    @State private var band: String
+    @State private var isSubmitting = false
+    @State private var result: (Bool, String)?
+
+    private let bands = FT8StandardFrequency.bands
+
+    init(record: QSORecordModel, onDuplicate: @escaping (String, String, String) async -> (Bool, String)) {
+        self.record = record
+        self.onDuplicate = onDuplicate
+        _qsoDate = State(initialValue: Self.dateTime(from: record["QSO_DATE"], time: record["TIME_ON"]) ??
+                          Self.dateTime(from: record["QSO_DATE"], time: "120000") ?? Date())
+        let sourceBand = record["BAND"].uppercased()
+        _band = State(initialValue: FT8StandardFrequency.bands.contains(sourceBand) ? sourceBand : "20M")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                LabeledContent("Copy from", value: "\(record["CALL"]) · \(record["QSO_DATE"]) · \(record["BAND"]) · \(record["MODE"])")
+                DatePicker("New QSO date", selection: $qsoDate, displayedComponents: .date)
+                DatePicker("New QSO time (UTC)", selection: $qsoDate, displayedComponents: .hourAndMinute)
+                Picker("New band", selection: $band) {
+                    ForEach(bands, id: \.self) { Text($0).tag($0) }
+                }
+                if let frequency = FT8StandardFrequency.frequencyMHz(for: band) {
+                    LabeledContent("FT8 frequency", value: "\(frequency) MHz")
+                }
+                Text("The duplicate is recorded in FT8 mode with the standard frequency shown above. Other contact details are copied from the source. Confirmation and upload marks are cleared. After saving, YAAM uploads to services enabled and configured for this station.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let result {
+                    Label(result.1, systemImage: result.0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(result.0 ? Color.green : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Duplicate QSO")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        if result?.0 == true {
+                            dismiss()
+                        } else {
+                            submit()
+                        }
+                    } label: {
+                        if isSubmitting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(result?.0 == true ? "Done" : "Duplicate & Upload")
+                        }
+                    }
+                    .disabled(isSubmitting)
+                }
+            }
+        }
+        .frame(minWidth: 480, minHeight: 300)
+        .environment(\.calendar, Self.utcCalendar)
+    }
+
+    private func submit() {
+        isSubmitting = true
+        result = nil
+        let date = Self.format(qsoDate, pattern: "yyyyMMdd")
+        let time = Self.format(qsoDate, pattern: "HHmm")
+        Task { @MainActor in
+            result = await onDuplicate(date, time, band)
+            isSubmitting = false
+        }
+    }
+
+    private static var utcCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    private static func dateTime(from date: String, time: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = utcCalendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        formatter.isLenient = false
+        let normalizedDate = QSOIdentity.normalizedDate(date)
+        let normalizedTime = QSOIdentity.normalizedTime(time)
+        guard normalizedDate.count == 8, normalizedTime.count == 6 else { return nil }
+        return formatter.date(from: normalizedDate + normalizedTime)
+    }
+
+    private static func format(_ date: Date, pattern: String) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = utcCalendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = pattern
+        return formatter.string(from: date)
+    }
+}
+
 // MARK: - Row Actions
 enum LogRowAction {
     case toggleSelection
@@ -107,6 +221,7 @@ enum LogRowAction {
     case openCongratulations
     case enrichCallsign
     case delete
+    case duplicateQSO
     case batchEnrich
     case batchReminders
     case batchEmails
@@ -135,6 +250,7 @@ struct LogTableView: View {
     @State private var cachedUnpinnedHeaders: [String] = []
     @State private var showFullConfirmationSyncPrompt = false
     @State private var selectedEQSLRecord: QSORecordModel? = nil
+    @State private var duplicateQSORecord: QSORecordModel? = nil
     @State private var showEQSLCardSheet = false
     @State private var showNextCredit = false
     @State private var nextCreditSelectedRecordID: UUID?
@@ -751,6 +867,16 @@ struct LogTableView: View {
                             Label("Export Selected (\(appState.selectedRecordIDs.count)) to ADIF...", systemImage: "square.and.arrow.down")
                         }
 
+                        Button {
+                            if let id = appState.selectedRecordIDs.first,
+                               let record = appState.qsoRecords.first(where: { $0.id == id }) {
+                                duplicateQSORecord = record
+                            }
+                        } label: {
+                            Label("Duplicate Selected QSO…", systemImage: "plus.square.on.square")
+                        }
+                        .disabled(appState.selectedRecordIDs.count != 1 || !appState.isOwnStationLogOpen)
+
                         // Upload the selected QSOs not yet at each service switched on with credentials; no download.
                         Button {
                             Task { await appState.syncSelectedQSOs() }
@@ -1010,7 +1136,9 @@ struct LogTableView: View {
                     LogTableScrollViewport(
                         columnWidths: currentUnpinned.map { columnWidths[$0] ?? defaultColumnWidth(for: $0) },
                         pinnedWidth: utilityColumnWidth + currentPinned.reduce(0) { $0 + (columnWidths[$1] ?? defaultColumnWidth(for: $1)) },
-                        fitColumnsToWidth: true
+                        // Keep user-selected widths intact. The viewport scrolls horizontally
+                        // when the visible columns are wider than the window.
+                        fitColumnsToWidth: false
                     ) { columnWindow in
                         let effectiveColumnWidths = Dictionary(uniqueKeysWithValues: (currentPinned + currentUnpinned).map {
                             ($0, (columnWidths[$0] ?? defaultColumnWidth(for: $0)) * columnWindow.scale)
@@ -1253,6 +1381,12 @@ struct LogTableView: View {
                 )
             }
         }
+        .sheet(item: $duplicateQSORecord) { record in
+            DuplicateQSOView(record: record) { date, time, band in
+                await appState.duplicateQSOForUpload(sourceID: record.id, date: date, time: time, band: band)
+            }
+            .environmentObject(appState)
+        }
         .sheet(isPresented: $isRoverControlSheetPresented) {
             RoverModeControlSheet()
                 .environmentObject(appState)
@@ -1286,6 +1420,7 @@ struct LogTableView: View {
         .onAppear {
             localSearchText = appState.searchText
             restoreColumnVisibility()
+            restoreColumnWidths()
             refreshHeaderCaches()
             inMemoryDisplayedLimit = LogTableLayout.pageSize
         }
@@ -1319,6 +1454,7 @@ struct LogTableView: View {
         }
         .onChange(of: appState.activeStationProfileID) { _, _ in
             restoreColumnVisibility()
+            restoreColumnWidths()
             refreshHeaderCaches()
         }
         }
@@ -1635,6 +1771,7 @@ struct LogTableView: View {
             },
             onAutoFit: {
                 autoFitColumnWidth(header)
+                persistColumnWidths()
             },
             onDelete: {
                 appState.deleteColumn(header: header)
@@ -1655,11 +1792,12 @@ struct LogTableView: View {
                     dragStartWidths[header] = columnWidths[header] ?? defaultColumnWidth(for: header)
                 }
                 if let start = dragStartWidths[header] {
-                    columnWidths[header] = max(40, start + translation)
+                    columnWidths[header] = min(600, max(40, start + translation))
                 }
             },
             onResizeEnd: {
                 dragStartWidths[header] = nil
+                persistColumnWidths()
             }
         )
     }
@@ -1762,6 +1900,8 @@ struct LogTableView: View {
             Task { await appState.fetchAndStoreQRZEmail(for: record["CALL"]) }
         case .delete:
             appState.deleteRecord(id: record.id)
+        case .duplicateQSO:
+            duplicateQSORecord = record
         case .batchEnrich:
             appState.enrichSelectedRecords()
         case .batchReminders:
@@ -1976,6 +2116,23 @@ struct LogTableView: View {
 
     private var columnVisibilityStorageKey: String {
         "logTable.explicitlyShownColumns.\(appState.activeStationProfileID?.uuidString ?? "default")"
+    }
+
+    private var columnWidthsStorageKey: String {
+        "logTable.columnWidths.\(appState.activeStationProfileID?.uuidString ?? "default")"
+    }
+
+    private func restoreColumnWidths() {
+        let saved = UserDefaults.standard.dictionary(forKey: columnWidthsStorageKey) as? [String: Double] ?? [:]
+        columnWidths = saved.reduce(into: [:]) { result, item in
+            guard !item.key.isEmpty, item.value.isFinite else { return }
+            result[item.key] = min(600, max(40, CGFloat(item.value)))
+        }
+    }
+
+    private func persistColumnWidths() {
+        let saved = columnWidths.mapValues { Double($0) }
+        UserDefaults.standard.set(saved, forKey: columnWidthsStorageKey)
     }
 
     private func restoreColumnVisibility() {
@@ -2493,6 +2650,14 @@ fileprivate struct LogRowView: View, Equatable {
 
     @ViewBuilder
     private func rowContextMenuContent(call: String) -> some View {
+        Button {
+            onAction(.duplicateQSO)
+        } label: {
+            Label("Duplicate QSO…", systemImage: "plus.square.on.square")
+        }
+
+        Divider()
+
         Button(isSelected ? "Deselect QSO" : "Select QSO") {
             onAction(.toggleSelection)
         }
@@ -3956,6 +4121,7 @@ struct HeaderCellView: View {
     let onResizeEnd: () -> Void
 
     @State private var isHovered: Bool = false
+    @State private var isResizing: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -3992,25 +4158,33 @@ struct HeaderCellView: View {
                 onSort()
             }
 
-            Rectangle()
-                .fill(Color(white: 0.22).opacity(0.6))
-                .frame(width: 6, height: 28)
+            ZStack {
+                Color.clear
+                Capsule()
+                    .fill(isResizing || isHovered ? Color.accentColor : Color(white: 0.42))
+                    .frame(width: isResizing || isHovered ? 2 : 1, height: isResizing || isHovered ? 18 : 12)
+            }
+                .frame(width: 10, height: 28)
                 .contentShape(Rectangle())
                 .onHover { inside in
-                    if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
                 }
                 .onTapGesture(count: 2) {
                     onAutoFit()
                 }
                 .gesture(
-                    DragGesture()
+                    DragGesture(minimumDistance: 1)
                         .onChanged { value in
+                            isResizing = true
                             onResizeChange(value.translation.width)
                         }
                         .onEnded { _ in
+                            isResizing = false
                             onResizeEnd()
                         }
                 )
+                .accessibilityLabel("Resize \(meta.title) column")
+                .accessibilityHint("Drag left or right to change the column width. Double-click to auto-fit.")
         }
         .frame(width: width, height: 28)
         .background(isSorted ? Color(white: 0.18) : Color(white: 0.12))

@@ -576,6 +576,8 @@ public final class HamTrackerEngine: ObservableObject {
             if shouldKeepRunning {
                 status = .idle
             }
+        case .setup, .preparing:
+            break
         @unknown default:
             break
         }
@@ -588,8 +590,8 @@ public final class HamTrackerEngine: ObservableObject {
         status = .reconnecting(attempt: reconnectAttempts)
 
         networkQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.shouldKeepRunning else { return }
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self, self.shouldKeepRunning else { return }
                 self.connectMQTT(callsign: callsign)
             }
         }
@@ -688,28 +690,26 @@ public final class HamTrackerEngine: ObservableObject {
     private func receiveNextMQTTData() {
         guard let connection = mqttConnection else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                self.processIncomingMQTTBytes(data)
-            }
-            if isComplete {
-                Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    self.processIncomingMQTTBytes(data)
+                }
+                if isComplete {
                     if self.shouldKeepRunning {
                         self.scheduleReconnect(callsign: self.activeSessionCallsign)
                     }
+                    return
                 }
-                return
-            }
-            if let error {
-                Task { @MainActor in
+                if let error {
                     self.status = .error("MQTT Recv: \(error.localizedDescription)")
                     if self.shouldKeepRunning {
                         self.scheduleReconnect(callsign: self.activeSessionCallsign)
                     }
+                    return
                 }
-                return
+                self.receiveNextMQTTData()
             }
-            self.receiveNextMQTTData()
         }
     }
 
@@ -1228,36 +1228,37 @@ public final class HamTrackerEngine: ObservableObject {
 
     private func handleClusterConnected(conn: NWConnection, callsign: String) {
         // Send Guest Login -> wait -> sh/dx 15 <callsign>
-        networkQueue.asyncAfter(deadline: .now() + 0.6) {
+        networkQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             let loginData = "GUEST\r\n".data(using: .isoLatin1) ?? Data()
             conn.send(content: loginData, completion: .contentProcessed({ _ in }))
 
-            self.networkQueue.asyncAfter(deadline: .now() + 0.8) {
+            self?.networkQueue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 let cmdData = "sh/dx 15 \(callsign)\r\n".data(using: .isoLatin1) ?? Data()
                 conn.send(content: cmdData, completion: .contentProcessed({ _ in }))
-                self.receiveClusterResponse(conn: conn, callsign: callsign)
+                Task { @MainActor [weak self] in
+                    self?.receiveClusterResponse(conn: conn, callsign: callsign)
+                }
             }
         }
     }
 
     private func receiveClusterResponse(conn: NWConnection, callsign: String) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, _ in
-            guard let self else { return }
-            if let data, let text = String(data: data, encoding: .isoLatin1) {
-                self.clusterReceiveBuffer.append(text)
-            }
-            if isComplete {
-                Task { @MainActor [weak self] in
-                    self?.parseClusterBuffer(callsign: callsign)
-                    self?.disconnectCluster()
+            let text = data.flatMap { String(data: $0, encoding: .isoLatin1) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let text { self.clusterReceiveBuffer.append(text) }
+                if isComplete {
+                    self.parseClusterBuffer(callsign: callsign)
+                    self.disconnectCluster()
+                    return
                 }
-                return
-            }
-            // Give 2.5 seconds to collect cluster response
-            self.networkQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.parseClusterBuffer(callsign: callsign)
-                    self?.disconnectCluster()
+                // Give 2.5 seconds to collect cluster response
+                self.networkQueue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.parseClusterBuffer(callsign: callsign)
+                        self?.disconnectCluster()
+                    }
                 }
             }
         }

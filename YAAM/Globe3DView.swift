@@ -13,7 +13,7 @@ import SwiftUI
 
 // MARK: - 3D Map Marker Data Model
 
-public struct Globe3DMarker: Identifiable, Sendable, Hashable {
+public nonisolated struct Globe3DMarker: Identifiable, Sendable, Hashable {
     public let id = UUID()
     public let callsign: String
     public let flag: String

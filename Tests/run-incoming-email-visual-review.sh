@@ -13,6 +13,7 @@ Path(sys.argv[1]).write_text("import SwiftUI\nimport AppKit\n" + source[start:en
 PYTHON
 swiftc -parse-as-library Tests/QRZIncomingEmailVisualReview.swift "$out/RequestsView.swift" \
     YAAM/QRZIncomingEmailLookup.swift YAAM/QRZAuthenticationPolicy.swift \
+    YAAM/IncomingContactReview.swift YAAM/QSOIdentity.swift \
     YAAM/QRZIncomingRecoveryArchive.swift YAAM/QRZIncomingEmailBatch.swift \
     YAAM/QRZIncomingBulkEmailView.swift YAAM/QRZIncomingBulkMail.swift -o "$out/preview"
 "$out/preview"

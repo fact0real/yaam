@@ -38,10 +38,10 @@ actor TQSLCoordinator {
         let recovered = PersistedQSO(id: UUID(), index: 2, fields: fields)
         let jobs = QSLSyncAll.queueChanges(records: [(recovered.id, recovered.fields)], profileID: station.id,
             providers: QSLSyncAll.incomingRecoveryProviders, existingJobs: [])
-        precondition(jobs.count == 3)
+        precondition(jobs.count == 4)
         let repeatedInput = QSLSyncAll.queueChanges(records: [(recovered.id, recovered.fields), (recovered.id, recovered.fields)],
             profileID: station.id, providers: QSLSyncAll.incomingRecoveryProviders, existingJobs: [])
-        precondition(repeatedInput.count == 3, "One upload intent per contact and service even with duplicate input IDs")
+        precondition(repeatedInput.count == 4, "One upload intent per contact and service even with duplicate input IDs")
         func sql(_ text: String) throws {
             var handle: OpaquePointer?
             guard sqlite3_open(db.databaseURL.path, &handle) == SQLITE_OK, let handle else { fatalError("Open test DB") }
@@ -64,7 +64,7 @@ actor TQSLCoordinator {
         try check(db.loadWorkspace(profileID: station.id).headers == ["CALL"])
         try check(db.loadQSLJobs(profileID: station.id).isEmpty, "No orphaned upload when saving fails")
         try sql("DROP TRIGGER fail_recovery_queue;")
-        // Even an audit failure at the end rolls back the local contact and all three jobs.
+        // Even an audit failure at the end rolls back the local contact and all four jobs.
         try sql("CREATE TRIGGER fail_recovery_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'incoming-recovery' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;")
         rejects { try commit(jobs) }
         try check(db.loadWorkspace(profileID: station.id).records.count == 1)
@@ -77,15 +77,15 @@ actor TQSLCoordinator {
         let reopened = try LogbookDatabase(baseDirectory: root.appendingPathComponent("Data"))
         try check(reopened.loadWorkspace(profileID: station.id).records.count == 2)
         let restoredJobs = try reopened.loadQSLJobs(profileID: station.id)
-        precondition(Set(restoredJobs.map(\.provider)) == [.lotw, .qrz, .clubLog])
+        precondition(Set(restoredJobs.map(\.provider)) == [.lotw, .qrz, .eqsl, .clubLog])
         precondition(restoredJobs.allSatisfy { !$0.adif.contains("EVIDENCE") && !$0.adif.contains(review.evidence) })
         try commit(jobs)
         try check(db.loadWorkspace(profileID: station.id).records.count == 2)
-        try check(db.loadQSLJobs(profileID: station.id).count == 3, "Replay must not create extra contacts or jobs")
+        try check(db.loadQSLJobs(profileID: station.id).count == 4, "Replay must not create extra contacts or jobs")
         var known = recovered.fields; known["APP_YAAM_QRZ_VERIFIED_PRESENT"] = "Y"
         let remaining = QSLSyncAll.queueChanges(records: [(recovered.id, known)], profileID: station.id,
             providers: QSLSyncAll.incomingRecoveryProviders, existingJobs: [])
-        precondition(Set(remaining.map(\.provider)) == [.lotw, .clubLog], "An explicitly verified QRZ entry only needs the other services")
+        precondition(Set(remaining.map(\.provider)) == [.lotw, .eqsl, .clubLog], "An explicitly verified QRZ entry only needs the other services")
         precondition(known["QRZLOG_QSL_RCVD"] == nil && known["LOTW_QSL_RCVD"] == nil)
         var stopped = jobs
         for i in stopped.indices { stopped[i].state = stopped[i].provider == .lotw ? .succeeded : .blocked }

@@ -68,6 +68,14 @@ struct QRZIncomingBulkEmailView: View {
         recipients.filter { previousIncomingEmail(for: $0.id) != nil }.count
     }
 
+    private var readySummary: String {
+        "\(readyCount) ready · \(missingCount) missing \(missingCount == 1 ? "email" : "emails")"
+    }
+
+    private var sendTitle: String {
+        "Send \(readyCount) email\(readyCount == 1 ? "" : "s")"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
@@ -116,7 +124,7 @@ struct QRZIncomingBulkEmailView: View {
                         .lineLimit(2)
                 }
                 HStack(spacing: 10) {
-                    Text("\(readyCount) ready · \(missingCount) missing email")
+                    Text(readySummary)
                         .font(.caption.weight(.medium))
                     if isSending {
                         ProgressView(value: Double(completed), total: Double(max(totalToSend, 1)))
@@ -129,7 +137,7 @@ struct QRZIncomingBulkEmailView: View {
                     Spacer()
                     Button("Close") { dismiss() }
                         .disabled(isSending)
-                    Button("Send \(readyCount) personalized emails") {
+                    Button("Prepare \(readyCount) email\(readyCount == 1 ? "" : "s")") {
                         showSendConfirmation = true
                     }
                         .buttonStyle(.borderedProminent)
@@ -144,7 +152,7 @@ struct QRZIncomingBulkEmailView: View {
         .interactiveDismissDisabled(isSending)
         .confirmationDialog("Send separate personalized emails?",
                             isPresented: $showSendConfirmation) {
-            Button("Send \(readyCount) emails") { startSend() }
+            Button(sendTitle) { startSend() }
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("YAAM will send one message per callsign through your configured SMTP account. Requests from the same callsign are combined in one message.")

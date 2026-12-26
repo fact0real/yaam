@@ -122,6 +122,13 @@ nonisolated private struct CountryBandMatrixSummary: Sendable {
     }
 }
 
+private struct UnconfirmedCountryBandCard: Identifiable {
+    let band: String
+    let country: UnconfirmedCountryStatModel
+
+    var id: String { "\(band)|\(country.country)" }
+}
+
 // MARK: - Interactive Log Statistics Window
 struct StatisticsView: View {
     var isEmbeddedInTab: Bool = false
@@ -179,11 +186,8 @@ struct StatisticsView: View {
     }
 
     private var visibleUnconfirmedBandCountryStatistics: [UnconfirmedBandCountryStatModel] {
-        guard selectedUnconfirmedBand != "All Bands" else {
-            return currentSnapshot.unconfirmedBandCountryStatistics
-        }
-
-        return currentSnapshot.unconfirmedBandCountryStatistics.filter { $0.band == selectedUnconfirmedBand }
+        currentSnapshot.unconfirmedBandCountryStatistics
+            .filter { selectedUnconfirmedBand == "All Bands" || $0.band == selectedUnconfirmedBand }
     }
 
     private var dxccEmailAddressCount: Int {
@@ -736,58 +740,43 @@ struct StatisticsView: View {
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 220)
                             } else {
-                                ForEach(visibleUnconfirmedBandCountryStatistics) { bandStat in
-                                    let totalQSOs = bandStat.countries.reduce(0) { $0 + $1.qsoCount }
-                                    let totalCallsigns = Set(bandStat.countries.flatMap { $0.callsigns }).count
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        // ── Band Header Row ─────────────────────────────────
-                                        HStack(spacing: 10) {
-                                            Text(bandStat.band)
-                                                .font(.system(.headline, design: .monospaced))
-                                                .foregroundColor(.accentColor)
-                                            Spacer()
-                                            // Total unconfirmed QSOs
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "dot.radiowaves.left.and.right")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundColor(.orange)
-                                                Text("\(totalQSOs) QSOs")
-                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                                    .foregroundColor(.orange)
-                                            }
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(Color.orange.opacity(0.12), in: Capsule())
-                                            // Total unique callsigns
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "person.2.wave.2.fill")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundColor(.purple)
-                                                Text("\(totalCallsigns) calls")
-                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                                    .foregroundColor(.purple)
-                                            }
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(Color.purple.opacity(0.12), in: Capsule())
-                                            // Country count
-                                            Text("\(bandStat.countries.count) DXCC")
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                        }
+                                let totalQSOs = visibleUnconfirmedBandCountryStatistics.flatMap(\.countries).reduce(0) { $0 + $1.qsoCount }
+                                let totalCallsigns = Set(visibleUnconfirmedBandCountryStatistics.flatMap(\.countries).flatMap(\.callsigns)).count
+                                HStack(spacing: 8) {
+                                    Label("\(totalQSOs) QSOs", systemImage: "dot.radiowaves.left.and.right")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.orange)
+                                    Label("\(totalCallsigns) calls", systemImage: "person.2.wave.2.fill")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.purple)
+                                    Text("\(visibleUnconfirmedBandCountryStatistics.reduce(0) { $0 + $1.countries.count }) targets · sorted oldest to newest within each band")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 0)
+                                }
 
-                                        // ── Country Cards Grid ───────────────────────────────
-                                        // adaptive(min,max with same value) ensures all cards are equal width
-                                        // and each card uses maxWidth:.infinity to eliminate trailing gaps
+                                ForEach(visibleUnconfirmedBandCountryStatistics) { bandStat in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 8) {
+                                            Text(bandStat.band.uppercased())
+                                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(.primary)
+                                            Text("\(bandStat.countries.count) countries · oldest contact first")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.top, 4)
+
                                         LazyVGrid(
-                                            columns: [GridItem(.adaptive(minimum: 148), spacing: 8)],
+                                            columns: [GridItem(.adaptive(minimum: 205), spacing: 8)],
                                             alignment: .leading,
                                             spacing: 8
                                         ) {
-                                            ForEach(bandStat.countries) { countryStat in
+                                            ForEach(bandStat.countries) { country in
                                                 UnconfirmedCountryButton(
                                                     band: bandStat.band,
-                                                    countryStat: countryStat,
+                                                    countryStat: country,
                                                     emailLookupCallsignInProgress: activeEmailLookupCallsign,
                                                     onOpenContact: showUnconfirmedContactInLog,
                                                     onCheckConfirmation: { contact in
@@ -798,18 +787,11 @@ struct StatisticsView: View {
                                                         prepareEmail(for: record, qslDelivery: false)
                                                     }
                                                 ) {
-                                                    showUnconfirmedQSOs(
-                                                        band: bandStat.band,
-                                                        country: countryStat.country
-                                                    )
+                                                    showUnconfirmedQSOs(band: bandStat.band, country: country.country)
                                                 }
                                             }
                                         }
                                     }
-                                    .padding(10)
-                                    .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
-                                    .cornerRadius(6)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.2), lineWidth: 1))
                                 }
                             }
                         }
@@ -2286,7 +2268,7 @@ struct UnconfirmedCountryButton: View {
 
     // Age-based Chroma: Bright green (fresh) -> Amber -> Brown (oldest)
     private var ageColor: Color {
-        guard let daysAgo = countryStat.daysAgo else {
+        guard let daysAgo = countryStat.earliestDaysAgo else {
             return Color(red: 0.85, green: 0.45, blue: 0.15)
         }
         switch daysAgo {
@@ -2298,17 +2280,11 @@ struct UnconfirmedCountryButton: View {
         }
     }
 
-    private var dateBadgeText: String {
-        guard !countryStat.latestQSODateString.isEmpty else { return "—" }
-        if let d = countryStat.daysAgo {
-            if d == 0  { return "Today" }
-            if d == 1  { return "1d ago" }
-            if d < 30  { return "\(d)d ago" }
-            if d < 90  { return "\(max(1, d/7))w ago" }
-            if d < 365 { return "\(max(1, d/30))mo ago" }
-            return "\(max(1, d/365))yr ago"
-        }
-        return countryStat.latestQSODateString
+    private var relativeAgeText: String {
+        guard let days = countryStat.earliestDaysAgo else { return "Age unknown" }
+        if days == 0 { return "Today" }
+        if days == 1 { return "1 day ago" }
+        return "\(days) days ago"
     }
 
     private var contactWithEmail: UnconfirmedQSOContactPreview? {
@@ -2339,31 +2315,28 @@ struct UnconfirmedCountryButton: View {
         } label: {
             VStack(alignment: .leading, spacing: 5) {
 
-                // ── Row 1: Flag + Country Name ─────────────────────────
+                // ── Row 1: Flag and Country Name ──────────────────────
                 HStack(spacing: 5) {
                     Text(countryToFlag(countryStat.country))
                         .font(.system(size: 14))
                     Text(countryStat.country)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
                 }
 
-                // ── Row 2: Date · Email · Stats ────────────────────────
+                // ── Row 2: Age · Email · Stats ────────────────────────
                 HStack(spacing: 4) {
-                    // Age / Date badge
-                    HStack(spacing: 2) {
-                        Image(systemName: "calendar")
-                            .font(.system(size: 7, weight: .medium))
-                        Text(dateBadgeText)
-                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .lineLimit(1)
-                    }
+                    Text(relativeAgeText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(ageColor)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
                     .background(ageColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                    .help("Oldest unconfirmed contact is \(relativeAgeText); cards are sorted from oldest to newest within this band.")
 
                     Spacer(minLength: 2)
 
@@ -2371,14 +2344,16 @@ struct UnconfirmedCountryButton: View {
                     if countryStat.emailsSentCount > 0 {
                         HStack(spacing: 2) {
                             Image(systemName: "envelope.fill")
-                                .font(.system(size: 7.5))
+                                .font(.system(size: 9, weight: .semibold))
                             Text("\(countryStat.emailsSentCount)")
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundColor(Color(red: 0.35, green: 0.65, blue: 1.0))
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color(red: 0.35, green: 0.65, blue: 1.0).opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                        .help("\(countryStat.emailsSentCount) emails sent to operators in this country on this band")
                     }
 
                     // QSO count (radio waves icon = contacts on the air)
@@ -2505,6 +2480,9 @@ struct UnconfirmedCountryButton: View {
 
     private var tooltipText: String {
         var lines = ["Show unconfirmed \(countryStat.country) QSOs on \(band)"]
+        if !countryStat.earliestQSODateString.isEmpty {
+            lines.append("📅 Earliest unconfirmed contact: \(countryStat.earliestQSODateString)")
+        }
         if !countryStat.latestQSODateString.isEmpty {
             let desc = countryStat.daysAgo.map { " (\($0) days ago)" } ?? ""
             lines.append("📅 Latest: \(countryStat.latestQSODateString)\(desc)")
@@ -3128,7 +3106,17 @@ nonisolated struct StatisticsSnapshot: Sendable {
         records: [QSORecordModel],
         emailHistory: [EmailHistoryEntry] = []
     ) -> [UnconfirmedBandCountryStatModel] {
-        var values: [String: [String: (total: Int, confirmed: Int, dates: [Date], dateStrings: [String], callsigns: Set<String>, contacts: [UnconfirmedQSOContactPreview])]] = [:]
+        // Keep each group's growing arrays in one accumulator. Copying a tuple out of
+        // nested dictionaries on every QSO duplicates all earlier contact previews.
+        final class Accumulator {
+            var total = 0
+            var confirmed = 0
+            var dates: [Date] = []
+            var dateStrings: [String] = []
+            var callsigns = Set<String>()
+            var contacts: [UnconfirmedQSOContactPreview] = []
+        }
+        var values: [String: [String: Accumulator]] = [:]
 
         // Match the app's outgoing QSL history policy; internal and failed mail is not a sent contact email.
         var emailCountsByCall: [String: (count: Int, lastDate: Date)] = [:]
@@ -3153,8 +3141,13 @@ nonisolated struct StatisticsSnapshot: Sendable {
             let canonical = ConfirmationOpportunityIndex.normalizedCountry(for: record)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let country = canonical.isEmpty ? "Unknown" : canonical
-            var countryValues = values[band] ?? [:]
-            var value = countryValues[country] ?? (total: 0, confirmed: 0, dates: [], dateStrings: [], callsigns: Set<String>(), contacts: [])
+            let value: Accumulator
+            if let existing = values[band]?[country] {
+                value = existing
+            } else {
+                value = Accumulator()
+                values[band, default: [:]][country] = value
+            }
             value.total += 1
             if record.isConfirmed { value.confirmed += 1 }
 
@@ -3174,8 +3167,6 @@ nonisolated struct StatisticsSnapshot: Sendable {
                 }
             }
 
-            countryValues[country] = value
-            values[band] = countryValues
         }
 
         let now = Date()
@@ -3201,12 +3192,43 @@ nonisolated struct StatisticsSnapshot: Sendable {
                     latestDateString = value.dateStrings.sorted(by: >).first ?? ""
                 }
 
+                let sortedContacts = value.contacts.sorted {
+                    let lhsKey = unconfirmedContactOrderKey($0)
+                    let rhsKey = unconfirmedContactOrderKey($1)
+                    if lhsKey != rhsKey {
+                        if let lhsKey { return rhsKey.map { lhsKey < $0 } ?? true }
+                        return false
+                    }
+                    return $0.callsign.localizedStandardCompare($1.callsign) == .orderedAscending
+                }
+                let oldestContact = sortedContacts.first
+                let earliestDate = oldestContact.flatMap { parseADIFDate($0.date) }
+                let earliestQSODateString: String
+                let oldestContactDate = oldestContact?.date.filter(\.isNumber) ?? ""
+                if oldestContactDate.count == 8 {
+                    earliestQSODateString = "\(oldestContactDate.prefix(4))-\(oldestContactDate.dropFirst(4).prefix(2))-\(oldestContactDate.suffix(2))"
+                } else if !oldestContactDate.isEmpty {
+                    earliestQSODateString = oldestContactDate
+                } else if let rawString = value.dateStrings.filter({ $0.count == 8 }).sorted().first {
+                    earliestQSODateString = "\(rawString.prefix(4))-\(rawString.dropFirst(4).prefix(2))-\(rawString.suffix(2))"
+                } else {
+                    earliestQSODateString = value.dateStrings.sorted().first ?? ""
+                }
+
                 let daysAgo: Int?
                 if let latest = latestDate {
                     let diff = calendar.dateComponents([.day], from: calendar.startOfDay(for: latest), to: calendar.startOfDay(for: now)).day
                     daysAgo = max(0, diff ?? 0)
                 } else {
                     daysAgo = nil
+                }
+
+                let earliestDaysAgo: Int?
+                if let earliest = earliestDate {
+                    let diff = calendar.dateComponents([.day], from: calendar.startOfDay(for: earliest), to: calendar.startOfDay(for: now)).day
+                    earliestDaysAgo = max(0, diff ?? 0)
+                } else {
+                    earliestDaysAgo = nil
                 }
 
                 // Check emails sent to any callsign for this unconfirmed country/band
@@ -3229,22 +3251,31 @@ nonisolated struct StatisticsSnapshot: Sendable {
                     latestQSODate: latestDate,
                     latestQSODateString: latestDateString,
                     daysAgo: daysAgo,
+                    earliestQSODateString: earliestQSODateString,
+                    earliestDaysAgo: earliestDaysAgo,
                     callsigns: Array(value.callsigns).sorted(),
-                    contactPreviews: value.contacts.sorted {
-                        if $0.date != $1.date { return $0.date > $1.date }
-                        return $0.time > $1.time
-                    },
+                    contactPreviews: sortedContacts,
                     emailsSentCount: sentEmails,
-                    lastEmailDate: latestEmailDate
+                    lastEmailDate: latestEmailDate,
+                    earliestContactOrderKey: sortedContacts.first?.chronologicalOrderKey
                 )
             }
             .sorted { lhs, rhs in
-                if lhs.qsoCount != rhs.qsoCount { return lhs.qsoCount > rhs.qsoCount }
+                let lhsDate = lhs.earliestContactOrderKey
+                let rhsDate = rhs.earliestContactOrderKey
+                if lhsDate != rhsDate {
+                    if let lhsDate { return rhsDate.map { lhsDate < $0 } ?? true }
+                    return false
+                }
                 return lhs.country.localizedStandardCompare(rhs.country) == .orderedAscending
             }
             return countries.isEmpty ? nil : UnconfirmedBandCountryStatModel(band: band, countries: countries)
         }
         .sorted { $0.band.localizedStandardCompare($1.band) == .orderedAscending }
+    }
+
+    private static func unconfirmedContactOrderKey(_ contact: UnconfirmedQSOContactPreview) -> String? {
+        contact.chronologicalOrderKey
     }
 
     private static func fourCharacterGrid(for record: QSORecordModel) -> String? {

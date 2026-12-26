@@ -489,7 +489,7 @@ Warm 73,
 
             I noticed your incoming QRZ Logbook confirmation request for our QSO on \(requestedDate).\(receivedNote) That contact may be missing from my local log or have inconsistent details. I would like to compare our actual records.
 
-            When you have a moment, would you please send me the time in UTC, band or frequency, mode, the callsign/location you worked, and the reports we exchanged? I will compare them with my own records before correcting or submitting anything.
+            When you have a moment, would you please confirm the exact UTC date and time, band or frequency, mode, the callsign/location you worked, and the reports we exchanged? I will compare these details with my own records before correcting or submitting anything.
 
             I am sorry for the extra step, and I appreciate your help. I am glad you reached out.
 

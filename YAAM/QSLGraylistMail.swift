@@ -10,6 +10,38 @@ nonisolated struct QSLGraylistMailRecipient: Identifiable, Sendable {
 nonisolated enum QSLGraylistMail {
     static let historyKind = "QSL_CONFIRMATION_REQUEST"
 
+    static func graylistNotice(callsign: String, contactCount: Int, stationCall: String,
+                               now: Date = Date(), timeZone: TimeZone = .current) -> (subject: String, body: String) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let monthStart = calendar.dateInterval(of: .month, for: now)!.start
+        let deadline = calendar.date(byAdding: DateComponents(month: 1, day: -1), to: monthStart)!
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "MMMM d, yyyy"
+        let cleanCall = QSLGraylistIndex.clean(callsign)
+        let cleanStation = stationCall.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let qsoWord = contactCount == 1 ? "contact" : "contacts"
+        return (
+            "QSL Graylist notice for \(cleanCall) — action requested by \(formatter.string(from: deadline))",
+            """
+            Dear \(cleanCall),
+
+            Our log currently records \(contactCount) distinct contacts with you and has not yet received a confirmation for them. Under our QSL policy, this places your callsign on our graylist. While this status remains active, calls from your station will receive lower priority and may not receive a response.
+
+            If you would like this status not to continue into next month, please confirm your outstanding \(qsoWord) by \(formatter.string(from: deadline)), preferably through LoTW or QRZ, or through Club Log or eQSL. Once a confirmation is received and recorded, the graylist status is removed automatically.
+
+            This notice is based on our current log and may not reflect a confirmation that has not yet synchronized. If you believe this is an error, please reply with the relevant QSO details.
+
+            Thank you for your attention and for the contacts. We hope to hear you again soon.
+
+            73,
+            \(cleanStation)
+            """
+        )
+    }
+
     // The entries are a snapshot of the visible list, independent of log-table filters.
     static func recipients(entries: [QSLGraylistEntry], records: [QSORecordModel],
                            profileID: UUID) -> [QSLGraylistMailRecipient] {

@@ -59,22 +59,21 @@ final class DXCCSpotAlertStore: ObservableObject {
               lastAlertAtByCode[entity.code].map({ now.timeIntervalSince($0) >= cooldown }) ?? true else { return }
         pendingEntityCodes.insert(entity.code)
 
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { [weak self] settings in
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
-                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
                     guard granted else {
                         Task { @MainActor [weak self] in self?.pendingEntityCodes.remove(entity.code) }
                         return
                     }
                     Task { @MainActor [weak self] in
-                        self?.deliver(spot, entityName: entity.name, code: entity.code, center: center)
+                        self?.deliver(spot, entityName: entity.name, code: entity.code, center: .current())
                     }
                 }
                 return
             }
             Task { @MainActor [weak self] in
-                self?.deliver(spot, entityName: entity.name, code: entity.code, center: center)
+                self?.deliver(spot, entityName: entity.name, code: entity.code, center: .current())
             }
         }
     }

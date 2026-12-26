@@ -240,6 +240,7 @@ struct SettingsView: View {
     @AppStorage("autoPi8HubURL") private var autoPi8HubURL = "https://autopi8.asis.sh"
     @AppStorage("autoPi8LogbookSyncEnabled") private var autoPi8LogbookSyncEnabled = false
     @AppStorage("autoPi8LogbookSyncIntervalMinutes") private var autoPi8LogbookSyncIntervalMinutes = 30.0
+    @State private var autoPi8HubAPIToken = ""
     @State private var autoPi8HubUsername = ""
     @State private var autoPi8HubPassword = ""
     @State private var autoPi8CredentialStatus = ""
@@ -1540,37 +1541,65 @@ struct SettingsView: View {
                 TextField("Hub HTTPS URL:", text: $autoPi8HubURL)
                     .textFieldStyle(.roundedBorder)
 
-                TextField("Username:", text: $autoPi8HubUsername)
-                    .textFieldStyle(.roundedBorder)
-                    .textContentType(.username)
-
-                SecureField("Password:", text: $autoPi8HubPassword)
+                SecureField("Read-only API token (qsos:read):", text: $autoPi8HubAPIToken)
                     .textFieldStyle(.roundedBorder)
                     .textContentType(.password)
 
-                Label("Login details are stored in the YAAM credential vault and used only to download the Hub ADIF export.", systemImage: "lock.fill")
+                Label("The read-only API token is stored in the YAAM credential vault. Create it in the Hub panel with qsos:read scope.", systemImage: "lock.fill")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                if CredentialVault.isBiometricLockEnabled && !CredentialVault.isVaultSessionUnlocked {
+                    HStack {
+                        Label("Credential vault locked. Unlock it to use the saved token.", systemImage: "lock.circle")
+                            .font(.caption)
+                        Button("Unlock Vault") {
+                            Task { @MainActor in
+                                let unlocked = await CredentialVault.authenticateWithBiometrics(reason: "Unlock your saved AutoPi8 API token")
+                                autoPi8CredentialStatus = unlocked ? "Credential vault unlocked" : "Credential vault remains locked"
+                                if unlocked { loadAllCredentialsAndPaths() }
+                            }
+                        }
+                    }
+                }
+
                 HStack {
-                    Button("Save Login") {
-                        let usernameSaved = CredentialVault.set(autoPi8HubUsername, for: .autoPi8HubUsername)
-                        let passwordSaved = CredentialVault.set(autoPi8HubPassword, for: .autoPi8HubPassword)
-                        autoPi8CredentialStatus = usernameSaved && passwordSaved ? "Saved" : "Could not save login in the credential vault"
-                        if usernameSaved && passwordSaved {
-                            autoPi8HubUsername = ""
-                            autoPi8HubPassword = ""
+                    Button("Save API Token") {
+                        let saved = CredentialVault.set(autoPi8HubAPIToken.trimmingCharacters(in: .whitespacesAndNewlines), for: .autoPi8HubAPIToken)
+                        autoPi8CredentialStatus = saved ? "Saved" : "Could not save token in the credential vault"
+                        if saved {
+                            autoPi8HubAPIToken = ""
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(autoPi8HubUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || autoPi8HubPassword.isEmpty)
+                    .disabled(autoPi8HubAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button("Remove Login", role: .destructive) {
-                        let usernameRemoved = CredentialVault.delete(.autoPi8HubUsername)
-                        let passwordRemoved = CredentialVault.delete(.autoPi8HubPassword)
-                        autoPi8CredentialStatus = usernameRemoved && passwordRemoved ? "Removed" : "Could not remove login from the credential vault"
+                    Button("Remove API Token", role: .destructive) {
+                        let removed = CredentialVault.delete(.autoPi8HubAPIToken)
+                        autoPi8CredentialStatus = removed ? "Removed" : "Could not remove token from the credential vault"
+                        if removed { UserDefaults.standard.removeObject(forKey: "autoPi8LogbookChangeCursor") }
                     }
                     credentialStatus(autoPi8CredentialStatus)
+                }
+
+                DisclosureGroup("Hub username and password") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("A saved Hub login can download the ADIF log when no API token is saved.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        TextField("Username", text: $autoPi8HubUsername)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Password", text: $autoPi8HubPassword)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Save Hub Login") {
+                            let nameSaved = CredentialVault.set(autoPi8HubUsername, for: .autoPi8HubUsername)
+                            let passwordSaved = CredentialVault.set(autoPi8HubPassword, for: .autoPi8HubPassword)
+                            autoPi8CredentialStatus = nameSaved && passwordSaved ? "Hub login saved" :
+                                (CredentialVault.accessFailureMessage ?? "Could not save Hub login")
+                            if nameSaved && passwordSaved { autoPi8HubPassword = "" }
+                        }
+                        .disabled(autoPi8HubUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || autoPi8HubPassword.isEmpty)
+                    }
+                    .padding(.top, 6)
                 }
 
                 Toggle("Import periodically", isOn: $autoPi8LogbookSyncEnabled)
@@ -1593,9 +1622,22 @@ struct SettingsView: View {
 
                 HStack {
                     Button("Sync Now") {
-                        appState.syncAutoPi8Logbook()
+                        Task { @MainActor in
+                            if CredentialVault.isBiometricLockEnabled && !CredentialVault.isVaultSessionUnlocked {
+                                autoPi8CredentialStatus = "Unlocking credential vault…"
+                                guard await CredentialVault.authenticateWithBiometrics(reason: "Unlock your saved AutoPi8 API token to sync contacts") else {
+                                    appState.syncAutoPi8Logbook()
+                                    autoPi8CredentialStatus = "Credential vault remains locked"
+                                    return
+                                }
+                                loadAllCredentialsAndPaths()
+                                autoPi8CredentialStatus = "Credential vault unlocked"
+                            }
+                            appState.syncAutoPi8Logbook()
+                        }
                     }
-                    if appState.autoPi8LogbookSyncStatus == "Downloading AutoPi8 ADIF…" {
+                    if appState.autoPi8LogbookSyncStatus == "Downloading AutoPi8 changes…" ||
+                        appState.autoPi8LogbookSyncStatus == "Downloading AutoPi8 ADIF with saved login…" {
                         ProgressView().controlSize(.small)
                     }
                     Text(appState.autoPi8LogbookSyncStatus)
@@ -1603,7 +1645,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text("YAAM signs in to the Central Hub, downloads its ADIF export, and safely merges new contacts and confirmation updates into the active Master Log. Similar contacts remain subject to YAAM's existing duplicate and conflict checks.")
+                Text("YAAM reads journal changes through the Hub API and safely merges new and updated contacts into the active Master Log. Changes are paged with a saved cursor. Remote deletion events are currently skipped.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -1857,6 +1899,7 @@ struct SettingsView: View {
         clubLogAPIKey = CredentialVault.value(for: .clubLogAPIKey)
         eqslPassword = CredentialVault.value(for: .eqslPassword)
         wavelogAPIKey = CredentialVault.value(for: .wavelogAPIKey)
+        autoPi8HubAPIToken = CredentialVault.value(for: .autoPi8HubAPIToken)
         autoPi8HubUsername = CredentialVault.value(for: .autoPi8HubUsername)
         autoPi8HubPassword = CredentialVault.value(for: .autoPi8HubPassword)
         refreshSDRControlPath()

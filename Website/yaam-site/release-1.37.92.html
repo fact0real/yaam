@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YAAM 1.37.92 release notes</title>
+<main>
+  <h1>YAAM 1.37.92 (249)</h1>
+  <p>Published December 26, 2026 · Non-notarized developer preview</p>
+  <ul>
+    <li>QRZ Incoming keeps stable request history, checks local QSOs against request-time and same-day evidence, and provides safer recovery and review paths. Bulk email and automatic refresh have clearer progress and failure handling.</li>
+    <li>AutoPi8 Hub can use a read-only API token to import journal changes page by page with a saved cursor, with the saved Hub login retained as a fallback. Manual sync requests wait for active log work and report what is holding them.</li>
+    <li>Log, confirmation and QSL workflows avoid overlapping operations that could change the active log during a sync.</li>
+    <li>FT8 band guidance uses the standard digital calling frequencies. Log Table, duplicate-QSO actions, statistics and country planning receive additional workflow and reliability improvements.</li>
+  </ul>
+  <p>macOS 15.6 or later, Apple Silicon (arm64). Ad-hoc-signed and not Apple-notarized. Publisher-signed Sparkle update metadata is separate from Apple notarization. Hardware transmit behavior and live provider workflows were not tested for this release.</p>
+</main>
+</html>

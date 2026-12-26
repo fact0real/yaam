@@ -15,6 +15,7 @@ import Security
 enum SecureCredential: String, CaseIterable {
     case autoPi8HubUsername = "autopi8.hub.username"
     case autoPi8HubPassword = "autopi8.hub.password"
+    case autoPi8HubAPIToken = "autopi8.hub.api-token"
     case qrzPassword = "qrz.password"
     case qrzAPIKey = "qrz.api-key"
     case lotwPassword = "lotw.password"
@@ -631,12 +632,22 @@ nonisolated enum CredentialVault {
         return !KeychainStore.string(for: credential.rawValue).isEmpty
     }
 
+    /// Presence metadata only. This never queries Keychain and is safe for explaining a vault read failure.
+    static func hasStoredValuePresenceHint(for credential: SecureCredential) -> Bool {
+        UserDefaults.standard.bool(forKey: presenceKey(account: credential.rawValue))
+    }
+
     static func hasStationQRZAPIKeyHint(profileID: UUID) -> Bool {
         let account = stationQRZAccount(profileID: profileID)
         if UserDefaults.standard.bool(forKey: presenceKey(account: account)) {
             return true
         }
         return !KeychainStore.string(for: account).isEmpty
+    }
+
+    /// Presence metadata only. This never queries Keychain.
+    static func hasStationQRZAPIKeyPresenceHint(profileID: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: presenceKey(account: stationQRZAccount(profileID: profileID)))
     }
 
     private static func stationQRZAccount(profileID: UUID) -> String {

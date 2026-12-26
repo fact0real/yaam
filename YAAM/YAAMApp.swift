@@ -24,6 +24,7 @@ struct YAAMApp: App {
     @NSApplicationDelegateAdaptor(YAAMAppDelegate.self) private var appDelegate
     @StateObject private var appState = AppState()
     @StateObject private var updater = YAAMUpdater.shared
+    @State private var openedIncomingAutomation = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -40,6 +41,11 @@ struct YAAMApp: App {
                 )
                 .onAppear {
                     appState.loadRecentLogsFromDatabase()
+                    QRZIncomingAutomaticScheduler.start(appState: appState)
+                    if !openedIncomingAutomation && ProcessInfo.processInfo.arguments.contains("--process-eligible-qrz-incoming") {
+                        openedIncomingAutomation = true
+                        appState.showQRZIncomingSheet = true
+                    }
                     DXCCConfirmationFollowUpScheduler.start(appState: appState)
                     updater.start()
                 }

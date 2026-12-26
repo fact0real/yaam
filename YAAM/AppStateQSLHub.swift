@@ -208,7 +208,7 @@ extension AppState {
     /// when the queue is already busy, nothing is done and the result says so.
     @MainActor
     func uploadNeverSentQSOs(selectedIDs: Set<UUID>? = nil, approved: QSLSyncPreview? = nil) async -> QSLSyncUploadRun {
-        guard !isProcessingQSLQueue else { return QSLSyncUploadRun(busy: true) }
+        guard !isProcessingQSLQueue, !isAutoPi8LogbookSyncRunning else { return QSLSyncUploadRun(busy: true) }
         var run = QSLSyncUploadRun()
         if let problem = qslOwnLogProblem {
             for provider in QSLProvider.allCases { run.notChecked[provider] = problem }
@@ -258,7 +258,7 @@ extension AppState {
     func syncSelectedQSOs() async {
         let engine = QSLSyncEngine.shared
         let daemon = ZeroClickCloudUploadDaemon.shared
-        guard !engine.isSyncing, !isUnifiedSyncRunning, !isSyncingAPI, !isProcessingQSLQueue, !isLoading,
+        guard !engine.isSyncing, !isUnifiedSyncRunning, !isSyncingAPI, !isProcessingQSLQueue, !isLoading, !isAutoPi8LogbookSyncRunning,
               !daemon.isUploading, !daemon.isFlushingQueue else {
             qslHubStatus = "Another sync or upload is running; Sync Selected did nothing"
             engine.appendLog(level: .warning, service: "Sync Selected", message: "⚠️ \(qslHubStatus)")
@@ -294,7 +294,7 @@ extension AppState {
         approved: QSLSyncPreview? = nil,
         verifiedAbsentKeys: Set<String> = []
     ) async -> [QSLPassSummary] {
-        guard !isProcessingQSLQueue, let database = logbookDatabase else { return [] }
+        guard !isProcessingQSLQueue, !isAutoPi8LogbookSyncRunning, let database = logbookDatabase else { return [] }
         // R16: with a Guest Log open, the station's jobs are not for these QSOs: nothing is sent and nothing dropped.
         if let problem = qslOwnLogProblem {
             qslHubStatus = "Nothing uploaded: \(problem)"
@@ -433,7 +433,7 @@ extension AppState {
 
     @MainActor
     func downloadEQSLConfirmations() async {
-        guard !isProcessingQSLQueue else { return }
+        guard !isProcessingQSLQueue, !isAutoPi8LogbookSyncRunning else { return }
         isProcessingQSLQueue = true
         qslHubStatus = "Downloading eQSL Inbox..."
         do {
@@ -471,7 +471,7 @@ extension AppState {
     }
 
     func downloadLoTWAndQRZConfirmations() {
-        guard !isProcessingQSLQueue, !isSyncingAPI else { return }
+        guard !isProcessingQSLQueue, !isSyncingAPI, !isAutoPi8LogbookSyncRunning else { return }
         qslHubStatus = "Downloading LoTW and QRZ confirmations..."
         syncConfirmations(sources: [.lotw, .qrz], showCompletionAlert: false) { [weak self] summary in
             guard let self else { return }
@@ -482,7 +482,7 @@ extension AppState {
 
     @MainActor
     func downloadClubLogLoTWState() async {
-        guard !isProcessingQSLQueue, !isSyncingAPI else { return }
+        guard !isProcessingQSLQueue, !isSyncingAPI, !isAutoPi8LogbookSyncRunning else { return }
         isProcessingQSLQueue = true
         qslHubStatus = "Downloading Club Log LoTW state..."
         do {

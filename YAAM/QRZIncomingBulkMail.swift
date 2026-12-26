@@ -23,7 +23,7 @@ enum QRZIncomingBulkMail {
 
     I noticed your incoming QRZ Logbook confirmation request for {qso_dates}. Those contacts may be missing from my log or have inconsistent details, so I would like to compare our actual records.
 
-    Could you please send me the UTC time, band or frequency, mode, the callsign/location you worked, and the reports we exchanged? I will compare them with my own records before correcting or submitting anything.
+    Could you please confirm the exact UTC date and time, band or frequency, mode, the callsign/location you worked, and the reports we exchanged? I will compare these details with my own records before correcting or submitting anything.
 
     Sorry for the extra step, and thanks for helping me sort this out.
 

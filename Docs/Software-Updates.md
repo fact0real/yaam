@@ -46,6 +46,12 @@ Official references: [setup](https://sparkle-project.org/documentation/), [sandb
 
 The publisher currently has an Apple Development identity, not a Developer ID distribution identity. This is why the downloadable build is clearly a non-notarized developer preview; neither the website nor updater claims Apple notarization. Future production releases should use Developer ID/archive export and notarization, without changing the public Ed25519 key accidentally.
 
+## 1.37.92 (249) publication
+
+QRZ Incoming adds stable request history, time-aware local receipt matching and guarded recovery/review paths. AutoPi8 Hub supports paged read-only journal sync with a saved cursor and a legacy login fallback. Manual sync waits for active log operations and reports the blocker. QSL and confirmation workflows add reciprocal exclusion with AutoPi8; FT8 band guidance uses standard digital frequencies. Additional table, duplicate-QSO, statistics and country-planning improvements are included.
+
+Validation: Debug and optimized Release builds, focused incoming-review/recovery/email, workspace, FT8 timing, DXCC and QSL regression suites. The corresponding app and source archives, website and GitHub release use the same version. This is an ad-hoc-signed, non-notarized developer preview for macOS 15.6+ on Apple Silicon; live provider and physical-radio behavior were not tested.
+
 
 ## 1.37.57 (207) publication
 

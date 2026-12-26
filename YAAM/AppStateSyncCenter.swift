@@ -142,7 +142,7 @@ extension AppState {
     }
 
     func runUnifiedSync(includeConfirmations: Bool = true) {
-        guard !isUnifiedSyncRunning, !isLoading, !isSyncingAPI, !QSLSyncEngine.shared.isSyncing else { return }
+        guard !isUnifiedSyncRunning, !isLoading, !isSyncingAPI, !isAutoPi8LogbookSyncRunning, !QSLSyncEngine.shared.isSyncing else { return }
         refreshSyncServiceConfiguration()
         isUnifiedSyncRunning = true
 

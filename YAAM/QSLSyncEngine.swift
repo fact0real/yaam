@@ -114,6 +114,7 @@ public final class QSLSyncEngine: ObservableObject {
         // loading, nothing is uploaded or downloaded, and it says so. R16: only on the station's own log.
         let daemon = ZeroClickCloudUploadDaemon.shared
         guard !isSyncing, !appState.isUnifiedSyncRunning, !appState.isSyncingAPI, !appState.isProcessingQSLQueue,
+              !appState.isAutoPi8LogbookSyncRunning,
               !appState.isLoading, !daemon.isUploading, !daemon.isFlushingQueue else {
             lastRunSummary = "Another sync or upload is running; Sync All did nothing."
             appendLog(level: .warning, service: "Sync Manager", message: "⚠️ \(lastRunSummary)")

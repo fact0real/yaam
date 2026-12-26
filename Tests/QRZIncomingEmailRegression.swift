@@ -12,7 +12,10 @@ import WebKit
 @main struct QRZIncomingEmailRegression {
     @MainActor static func main() async {
         var checks = 0
-        func expect(_ condition: @autoclosure () -> Bool) { precondition(condition()); checks += 1 }
+        func expect(_ condition: @autoclosure () -> Bool, _ message: String = "") {
+            if !condition() { fatalError("QRZ incoming email regression check \(checks + 1) failed. \(message)") }
+            checks += 1
+        }
         func status(_ text: String = "", call: String = "W1AW", path: String = "https://www.qrz.com/db/W1AW",
                     profile: String = "W1AW", field: Bool = true, encoded: String = "", blocked: Bool = false, authenticated: Bool = true) -> QRZIncomingEmailStatus {
             QRZIncomingEmailEvidence.status(call: call, url: URL(string: path), profileCall: profile,
@@ -117,23 +120,28 @@ import WebKit
         expect(stopped.status(for: "ZZ2TEST") == .unchecked)
         expect(stopped.status(for: "ZZ3TEST") == .unchecked)
 
-        // A sheet receives a nonempty, immutable snapshot of selected, email-ready requests.
+        // A sheet receives a nonempty, immutable snapshot of selected requests, preserving known addresses and allowing manual addressing.
         let requests = ["ZZ1TEST", "ZZ2TEST", "ZZ3TEST", "ZZ4TEST", "ZZ1TEST"].enumerated().map {
             QRZIncomingConfirmation(callsign: $0.element, qsoDate: "2026-11-0\($0.offset + 1)", requestedAt: "", rawSummary: "", qsoID: String($0.offset))
         }
         let allIDs = Set(requests.map(\.id))
         let profileID = UUID()
         let snapshot = QRZIncomingEmailBatch(requests: requests, selectedIDs: allIDs, states: batchChecker.states, profileID: profileID)
-        expect(snapshot?.requests.count == 2)
-        expect(snapshot?.emails == ["ZZ1TEST": "fixture@example.org"])
-        expect(snapshot?.profileID == profileID)
+        expect(snapshot?.requests.count == 5, "Selected valid callsign requests should remain in the draft batch")
+        expect(snapshot?.emails == ["ZZ1TEST": "fixture@example.org"], "Published email should be prefilled")
+        expect(snapshot?.requests.contains(where: { $0.callsign == "ZZ2TEST" }) == true,
+               "A request without a published email remains selectable for manual addressing")
+        expect(snapshot?.profileID == profileID, "Draft must retain its station profile")
         let groups = QRZIncomingBulkMail.group(snapshot!.requests.map { .init(id: $0.id, callsign: $0.callsign, qsoDate: $0.qsoDate) })
-        expect(groups.count == 1 && groups[0].requestIDs.count == 2)
+        expect(groups.count == 4 && groups.first(where: { $0.callsign == "ZZ1TEST" })?.requestIDs.count == 2,
+               "Requests should group into one message per callsign")
         batchChecker.reset()
         expect(snapshot?.emails["ZZ1TEST"] == "fixture@example.org")
-        expect(QRZIncomingEmailBatch(requests: requests, selectedIDs: allIDs, states: batchChecker.states, profileID: profileID) == nil)
+        let manualOnly = QRZIncomingEmailBatch(requests: requests, selectedIDs: allIDs, states: batchChecker.states, profileID: profileID)
+        expect(manualOnly?.requests.count == 5 && manualOnly?.emails.isEmpty == true)
         expect(QRZIncomingEmailBatch(requests: requests, selectedIDs: [], states: ["ZZ1TEST": .available("fixture@example.org")], profileID: profileID) == nil)
-        expect(QRZIncomingEmailBatch(requests: requests, selectedIDs: allIDs, states: ["ZZ1TEST": .available("bad")], profileID: profileID) == nil)
+        let invalidAddress = QRZIncomingEmailBatch(requests: requests, selectedIDs: allIDs, states: ["ZZ1TEST": .available("bad")], profileID: profileID)
+        expect(invalidAddress?.emails.isEmpty == true, "Invalid provider data is omitted so it cannot be sent accidentally")
 
         let page = EmailFixturePage()
         for (html, expected) in [

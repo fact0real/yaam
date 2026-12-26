@@ -38,7 +38,13 @@ struct DriverSafetyTimerMessageRegression {
         let icom = IcomUSBRadioDriver.shared, xiegu = Xiegu6100Driver.shared
         let radios: [(String, () -> Void, () -> Bool, () -> String)] = [
             ("TX-500", { tx500.isConnected = true; tx500.setPTT(true, maximumDuration: 1) }, { tx500.isTransmitting }, { tx500.lastMessage }),
-            ("FX-4CR", { fx4cr.isConnected = true; fx4cr.setPTT(true, maximumDuration: 1) }, { fx4cr.isTransmitting }, { fx4cr.lastMessage }),
+            ("FX-4CR", {
+                // Use the Bluetooth path so this stand-in test observes the safety timer after the real
+                // USB RTS-release gate has been initialized by connect().
+                fx4cr.connect(port: "/dev/stand-in", type: .bluetooth)
+                fx4cr.isConnected = true
+                fx4cr.setPTT(true, maximumDuration: 1)
+            }, { fx4cr.isTransmitting }, { fx4cr.lastMessage }),
             ("Icom USB", { icom.isConnected = true; icom.setPTT(true, maximumDuration: 1) }, { icom.isTransmitting }, { icom.lastMessage }),
             ("Xiegu X6100", { xiegu.isConnected = true; xiegu.setPTT(true, maximumDuration: 1) }, { xiegu.isTransmitting }, { xiegu.lastMessage }),
         ]

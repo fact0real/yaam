@@ -718,7 +718,8 @@ struct QSLSyncAllRegression {
               hub.contains("QSLSyncAll.isOwnLog(isMasterMode: isMasterMode, loadedProfileID: loadedWorkspaceProfileID, activeProfileID: activeStationProfileID)"))
         check("the queue run takes due jobs, looks again at each with review, and runs each service in passOrder",
               queueRun.contains("QSLSyncAll.dueJobs(qslQueueJobs, now: Date(), providers: providers, qsoIDs: qsoIDs)") &&
-              queueRun.contains("switch QSLSyncAll.review(job, currentFields: fieldsByID[job.qsoID]) {") &&
+              queueRun.contains("review = QSLSyncAll.review(job, currentFields: fieldsByID[job.qsoID])") &&
+              queueRun.contains("switch review {") &&
               queueRun.contains("let jobs = QSLSyncAll.passOrder(toSend.filter { $0.provider == provider })") &&
               queueRun.contains("pass.record(QSLBatchOutcome(result), for: batch, now: Date())") && queueRun.contains("pass.finish(now: Date())"))
         let uploadAt = engine.range(of: "await appState.uploadNeverSentQSOs(approved: approved)")?.lowerBound
@@ -732,8 +733,20 @@ struct QSLSyncAllRegression {
         check("Sync All uploads first, runs one at a time (the daemon and a loading log included), and its last line comes from finalLine",
               uploadAt != nil && downloadAt != nil && uploadAt! < downloadAt! &&
               syncAll.contains("!appState.isSyncingAPI, !appState.isProcessingQSLQueue,") &&
+              syncAll.contains("!appState.isAutoPi8LogbookSyncRunning,") &&
               syncAll.contains("!appState.isLoading, !daemon.isUploading, !daemon.isFlushingQueue else {") &&
               engine.contains("self.lastLoTWQRZSummary = summary // R10 report") && syncAll.contains("lastRunSummary = end.text"))
+        check("Sync Selected and the QSL queue do not overlap an AutoPi8 Hub import",
+              selectedSync.contains("!isAutoPi8LogbookSyncRunning") &&
+              queueRun.contains("!isAutoPi8LogbookSyncRunning") &&
+              hub.contains("!isAutoPi8LogbookSyncRunning"))
+        check("a manual AutoPi8 request waits for the named blocker and retries after it clears",
+              appState.contains("autoPi8ManualSyncRequested = true") &&
+              appState.contains("Manual AutoPi8 sync waiting for ") &&
+              appState.contains("blockers.joined(separator:") &&
+              appState.contains("Task.sleep(for: .seconds(5))") &&
+              appState.contains("if isLoading { blockers.append(\"a log load or save\") }") &&
+              appState.contains("if isSyncingAPI { blockers.append(\"a LoTW or QRZ confirmation sync\") }"))
         check("Sync All gives endOfSync exactly what it saw, and the readiness the same credentials each download tests",
               ["let readiness = QSLSyncReport.downloadReadiness(",
                "lotwUsername: UserDefaults.standard.string(forKey: \"lotwUsername\") ?? \"\",",

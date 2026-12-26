@@ -15,6 +15,7 @@ struct QRZIncomingBulkMailRegression {
                                               recipient: grouped[0], name: "Alex", myCallsign: "EP2AES")
         precondition(body.contains("Hi Alex (K1ABC)"))
         precondition(body.contains("2026-10-02, 2026-10-03"))
+        precondition(body.contains("confirm the exact UTC date and time"))
         precondition(body.contains("Best 73,\nEP2AES"))
         precondition(!QRZIncomingBulkMail.hasUnresolvedFields(body))
         let otherBody = QRZIncomingBulkMail.render(QRZIncomingBulkMail.defaultBody,

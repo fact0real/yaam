@@ -24,7 +24,7 @@ private let qrzIncomingRequestsCacheKey = "qrzIncomingRequests.v1"
 // QRZ Logbook intentionally has no public API for confirmation requests. This
 // small, session-bound reader only navigates the page the operator can open in a browser.
 @MainActor
-final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
+final class QRZIncomingScraper: NSObject, WKNavigationDelegate, WKUIDelegate {
     static let shared = QRZIncomingScraper()
 
     private var webView: WKWebView!
@@ -33,6 +33,7 @@ final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
     private var timeoutTask: Task<Void, Never>?
     private var pollCount = 0
     private var hasOpenedIncoming = false
+    private var navigationRetries = 0
 
     private var pendingRejectTarget: QRZIncomingConfirmation?
     private var pendingRejectReason: String = ""
@@ -40,12 +41,116 @@ final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
     private var isSubmittingReject = false
     private var rejectVerifyCount = 0
 
+    private var reviewAlert: String?
+
+    /// Submit the current QRZ Review form using an already verified station QSO.
+    /// The caller must establish a unique confirmed local match before calling.
+    func confirmIncomingReview(request: QRZIncomingConfirmation, fields: [String: String]) async -> String {
+        guard request.qsoID.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil,
+              QSOIdentity.clean(fields["CALL"] ?? "") == IncomingContactReview.clean(request.callsign),
+              QSOIdentity.normalizedDate(fields["QSO_DATE"] ?? "") == QSOIdentity.normalizedDate(request.qsoDate) else {
+            return "Review skipped because the request and QSO do not match."
+        }
+        let time = QSOIdentity.normalizedTime((fields["TIME_ON"] ?? "").isEmpty ? (fields["TIME_OFF"] ?? "") : (fields["TIME_ON"] ?? ""))
+        let band = QSOIdentity.resolvedBand(fields)
+        let mode = QSOIdentity.effectiveMode(fields)
+        guard time.count >= 4, IncomingContactReview.receiptProbeBands.contains(band),
+              let frequency = Double(fields["FREQ"] ?? ""), frequency > 0, !mode.isEmpty else {
+            return "Review skipped because the logged time, band, frequency or mode is missing."
+        }
+        let incoming = await fetchIncoming()
+        guard incoming.succeeded, incoming.requests.contains(where: { $0.qsoID == request.qsoID &&
+            $0.callsign == request.callsign && $0.qsoDate == request.qsoDate }) else {
+            return "The QRZ request could not be verified before Review."
+        }
+        let values = ["id": request.qsoID, "call": request.callsign.uppercased(),
+                      "date": request.qsoDate, "time": String(time.prefix(2)) + ":" + String(time.dropFirst(2).prefix(2)),
+                      "band": band.lowercased(), "mode": mode, "freq": String(frequency),
+                      "sent": fields["RST_SENT"] ?? "", "received": fields["RST_RCVD"] ?? ""]
+        guard let data = try? JSONSerialization.data(withJSONObject: values),
+              let literal = String(data: data, encoding: .utf8) else { return "Invalid review data." }
+        let open = #"""
+        (function() {
+          if (location.protocol !== 'https:' || location.hostname !== 'logbook.qrz.com') return false;
+          const v = \#(literal);
+          const marker = document.getElementById('rcall-' + v.id);
+          const reject = Array.from(document.querySelectorAll('[onclick*="lb_reject"]')).find(e => {
+            const m = (e.getAttribute('onclick') || '').match(/lb_reject\s*\(\s*['"]?(\d+)['"]?\s*\)/);
+            return m && m[1] === v.id;
+          });
+          const row = (marker && marker.closest('tr')) || (reject && reject.closest('tr'));
+          const button = row && Array.from(row.querySelectorAll('button,a,input')).find(e =>
+            /^review$/i.test((e.innerText || e.value || '').trim()));
+          if (!button) return false;
+          button.click(); return true;
+        })()
+        """#
+        guard (try? await webView.evaluateJavaScript(open) as? Bool) == true else {
+            return "The QRZ Review action was unavailable."
+        }
+        let submit = #"""
+        (function() {
+          if (location.protocol !== 'https:' || location.hostname !== 'logbook.qrz.com') return 'untrusted';
+          const v = \#(literal);
+          const body = document.body && document.body.innerText || '';
+          const save = document.getElementById('savebut');
+          const date = document.getElementById('start_date');
+          const time = document.getElementById('start_time');
+          const band = document.getElementById('band2');
+          const freq = document.getElementById('freq2');
+          const mode = document.getElementById('mode1');
+          if (!save || !date || !time || !band || !freq || !mode || !/QSO Start/i.test(body) ||
+              !body.toUpperCase().includes(v.call)) return 'waiting';
+          if (!Array.from(band.options).some(o => o.value === v.band) ||
+              !Array.from(mode.options).some(o => o.value === v.mode)) return 'unsupported';
+          function set(el, value) {
+            el.value = value;
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+          set(band, v.band); set(mode, v.mode);
+          set(date, v.date); set(time, v.time); set(freq, v.freq);
+          if (v.sent) { const e=document.getElementById('rst_sent'); if (e) set(e,v.sent); }
+          if (v.received) { const e=document.getElementById('rst_rcvd'); if (e) set(e,v.received); }
+          if (date.value !== v.date || time.value.slice(0,5) !== v.time ||
+              band.value !== v.band || mode.value !== v.mode || Number(freq.value) !== Number(v.freq)) return 'field mismatch';
+          setTimeout(() => save.click(), 100);
+          return 'submitted';
+        })()
+        """#
+        reviewAlert = nil
+        var submitted = false
+        for _ in 0..<30 {
+            try? await Task.sleep(for: .milliseconds(500))
+            if let result = try? await webView.evaluateJavaScript(submit) as? String {
+                if result == "submitted" { submitted = true; break }
+                if result != "waiting" { return "QRZ Review stopped: \(result)." }
+            }
+        }
+        guard submitted else { return "QRZ Review did not load. Nothing was submitted." }
+        try? await Task.sleep(for: .seconds(3))
+        let alert = reviewAlert
+        let refreshed = await fetchIncoming()
+        guard refreshed.succeeded else { return "Review submitted; QRZ Incoming could not be verified. \(alert ?? "")" }
+        if refreshed.requests.contains(where: { $0.qsoID == request.qsoID }) {
+            return "QRZ still lists the request after Review. \(alert ?? "Confirmation remains unverified.")"
+        }
+        return "QRZ no longer lists the request after Review. \(alert ?? "")"
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        reviewAlert = String(message.prefix(240))
+        completionHandler()
+    }
+
     override init() {
         super.init()
         let configuration = QRZWebKitSession.browserLikeConfiguration()
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 900), configuration: configuration)
         webView.customUserAgent = QRZWebKitSession.userAgent
         webView.navigationDelegate = self
+        webView.uiDelegate = self
     }
 
     func fetchIncoming() async -> QRZIncomingFetchResult {
@@ -56,6 +161,7 @@ final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             pollCount = 0
+            navigationRetries = 0
             hasOpenedIncoming = false
             timeoutTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -74,7 +180,7 @@ final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
                     self.finish(QRZIncomingFetchResult(requests: [], message: "Invalid QRZ Logbook URL.", succeeded: false))
                     return
                 }
-                self.webView.load(QRZWebKitSession.browserLikeRequest(url: url, timeoutInterval: 30))
+                self.webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
             }
         }
     }
@@ -147,6 +253,14 @@ final class QRZIncomingScraper: NSObject, WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
             guard (error as NSError).code != NSURLErrorCancelled else { return }
+            if self.continuation != nil, (error as NSError).code == NSURLErrorNetworkConnectionLost,
+               self.navigationRetries < 2, let url = URL(string: "https://logbook.qrz.com/logbook") {
+                self.navigationRetries += 1
+                try? await Task.sleep(for: .seconds(self.navigationRetries))
+                guard self.continuation != nil else { return }
+                self.webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
+                return
+            }
             if self.rejectContinuation != nil {
                 self.finishReject(QRZRejectResult(succeeded: false, message: "QRZ Incoming navigation failed: \(error.localizedDescription)"))
             } else {
@@ -607,8 +721,9 @@ extension AppState {
             for request in legacy { qrzIncomingArchive.retain(request) }
             saveQRZIncomingCache()
         }
-        qrzIncomingRequests = qrzIncomingArchive.requests
-        qrzIncomingStatus = "Showing \(qrzIncomingRequests.count) saved recovery case(s). Refresh to check QRZ."
+        // Saved keys describe a previous session. Only a fresh fetch populates Incoming.
+        qrzIncomingRequests = []
+        qrzIncomingStatus = "Refresh to check current QRZ Incoming requests."
     }
 
     private func saveQRZIncomingCache() {
@@ -619,13 +734,12 @@ extension AppState {
 
     func retainQRZIncomingRecovery(_ request: QRZIncomingConfirmation) {
         qrzIncomingArchive.retain(request)
-        qrzIncomingRequests = qrzIncomingArchive.requests
         saveQRZIncomingCache()
     }
 
     func archiveQRZIncomingRecovery(_ request: QRZIncomingConfirmation) {
         qrzIncomingArchive.remove(request)
-        qrzIncomingRequests = qrzIncomingArchive.requests
+        qrzIncomingRequests.removeAll { $0.recoveryKey == request.recoveryKey }
         saveQRZIncomingCache()
     }
 
@@ -637,16 +751,18 @@ extension AppState {
         Task { @MainActor in
             let result = await QRZIncomingScraper.shared.fetchIncoming()
             self.isFetchingQRZIncoming = false
-            guard self.activeStationProfileID == fetchingProfileID else { return }
+            guard self.activeStationProfileID == fetchingProfileID else {
+                self.fetchQRZIncomingRequests()
+                return
+            }
             if result.succeeded {
                 self.qrzIncomingArchive.refresh(result.requests)
-                self.qrzIncomingRequests = self.qrzIncomingArchive.requests
+                self.qrzIncomingRequests = self.qrzIncomingArchive.currentRequests
                 self.saveQRZIncomingCache()
-                self.qrzIncomingStatus = result.message + " Saved recovery cases remain available until archived locally."
-            } else if self.qrzIncomingRequests.isEmpty {
                 self.qrzIncomingStatus = result.message
             } else {
-                self.qrzIncomingStatus = "\(result.message) Showing the last \(self.qrzIncomingRequests.count) saved request(s)."
+                self.qrzIncomingRequests = []
+                self.qrzIncomingStatus = result.message + " Refresh to verify current requests."
             }
             self.appendLog("QRZ Incoming: \(result.message)")
             if result.requests.isEmpty && result.message.localizedCaseInsensitiveContains("required") {
@@ -655,6 +771,34 @@ extension AppState {
                 self.playActivitySound(.success)
             }
         }
+    }
+
+    /// A batch check must start from the current QRZ Incoming page, never the retained recovery archive.
+    func refreshQRZIncomingRequestsForAutomation() async -> Bool {
+        guard !isFetchingQRZIncoming, !isRejectingQRZIncoming else {
+            qrzIncomingStatus = "Wait for the current QRZ Incoming action to finish before checking contacts."
+            return false
+        }
+        let profileID = activeStationProfileID
+        isFetchingQRZIncoming = true
+        qrzIncomingStatus = "Refreshing QRZ Incoming before checking current requests..."
+        let result = await QRZIncomingScraper.shared.fetchIncoming()
+        isFetchingQRZIncoming = false
+        guard activeStationProfileID == profileID else {
+            qrzIncomingStatus = "The active station changed during the QRZ refresh. No batch checks were started."
+            return false
+        }
+        guard result.succeeded else {
+            qrzIncomingStatus = "QRZ Incoming refresh failed. The previous list may be stale and was not checked. \(result.message)"
+            appendLog("QRZ Incoming batch stopped: \(result.message)")
+            return false
+        }
+        qrzIncomingArchive.refresh(result.requests)
+        qrzIncomingRequests = qrzIncomingArchive.currentRequests
+        saveQRZIncomingCache()
+        qrzIncomingStatus = result.message
+        appendLog("QRZ Incoming batch refreshed: \(result.message)")
+        return true
     }
 
     func rejectQRZIncomingRequest(_ incoming: QRZIncomingConfirmation, reason: String, comments: String = "") {
@@ -685,7 +829,7 @@ extension AppState {
 
             if result.succeeded {
                 self.qrzIncomingArchive.remove(incoming)
-                self.qrzIncomingRequests = self.qrzIncomingArchive.requests
+                self.qrzIncomingRequests.removeAll { $0.recoveryKey == incoming.recoveryKey }
                 self.saveQRZIncomingCache()
                 self.qrzIncomingStatus = "Rejected confirmation request from \(incoming.callsign) on QRZ.com."
                 self.appendLog("QRZ Incoming: successfully rejected confirmation request from \(incoming.callsign) on QRZ.com.")
@@ -785,6 +929,20 @@ extension AppState {
     }
 }
 
+@MainActor
+private enum QRZIncomingLaunchAutomation {
+    static var started = false
+    static var isPending: Bool {
+        !started && ProcessInfo.processInfo.arguments.contains("--process-eligible-qrz-incoming")
+    }
+
+    static func consumeRequest() -> Bool {
+        guard isPending else { return false }
+        started = true
+        return true
+    }
+}
+
 struct QRZIncomingRequestsView: View {
     private struct RejectionContext: Identifiable {
         let id = UUID()
@@ -793,6 +951,8 @@ struct QRZIncomingRequestsView: View {
         let missingEmail: Bool
     }
     @EnvironmentObject private var appState: AppState
+    @AppStorage(QRZIncomingAutomaticScheduler.enabledKey) private var automaticIncomingChecks = true
+    @AppStorage(QRZIncomingAutomaticScheduler.statusKey) private var automaticIncomingStatus = ""
     @Environment(\.dismiss) private var dismiss
     @State private var detailsAfterReview: QRZIncomingConfirmation?
     @State private var requestToReview: QRZIncomingConfirmation?
@@ -800,12 +960,22 @@ struct QRZIncomingRequestsView: View {
     @StateObject private var emailChecker: QRZIncomingEmailChecker
     @State private var selectedRequestIDs = Set<String>()
     @State private var emailBatch: QRZIncomingEmailBatch?
-    @State private var selectAvailableEmails = false
+    @State private var selectAllRequests = false
     @State private var showEmailQRZLogin = false
     @State private var showPastRecovery = false
+    @State private var showSavedCases = false
+    @State private var savedCaseToReview: QRZIncomingConfirmation?
     @State private var pastRecoveryCall = ""
     @State private var needsReview: [String: Bool] = [:]
     @State private var localCandidateIDs = Set<String>()
+    @State private var receiptProbeResults: [String: String] = [:]
+    @State private var qrzReceiptResults: [String: String] = [:]
+    @State private var qrzReceiptChecks = Set<String>()
+    @State private var qrzReceiptBatchTask: Task<Void, Never>?
+    @State private var qrzReceiptBatchProgress = 0
+    @State private var qrzReceiptBatchTotal = 0
+    @State private var qrzReceiptBatchSummary: String?
+    @State private var stopQRZReceiptBatchRequested = false
 
     init(emailChecker: QRZIncomingEmailChecker? = nil) {
         _emailChecker = StateObject(wrappedValue: emailChecker ?? QRZIncomingEmailChecker())
@@ -816,38 +986,47 @@ struct QRZIncomingRequestsView: View {
     }
 
     private func refreshLocalReviewState() {
-        // Email progress must not rescan the entire station log for every row and checkbox.
+        let state = IncomingContactReview.localRequestState(
+            requests: appState.qrzIncomingRequests,
+            records: appState.qsoRecords.map(\.fields),
+            stationCallsign: appState.currentStationCallsign
+        )
         needsReview = Dictionary(appState.qrzIncomingRequests.map {
-            ($0.id, appState.incomingRecoveryRecord($0) == nil)
+            ($0.id, state.needsReviewIDs.contains($0.id))
         }, uniquingKeysWith: { first, _ in first })
-        localCandidateIDs = Set(appState.qrzIncomingRequests.filter {
-            appState.hasIncomingCandidate(for: $0)
-        }.map(\.id))
+        localCandidateIDs = state.candidateIDs
     }
 
-    private var emailEligibleIDs: Set<String> {
+    private var emailRequestIDs: Set<String> {
         Set(outstanding.filter {
-            emailChecker.status(for: $0.callsign).email.map(QRZIncomingBulkMail.isUsableEmail) == true
+            QRZIncomingEmailEvidence.normalizedCall($0.callsign) != nil
         }.map(\.id))
     }
 
     private var allEmailRecipientsSelected: Bool {
-        selectAvailableEmails || (!emailEligibleIDs.isEmpty && selectedRequestIDs == emailEligibleIDs)
+        selectAllRequests || (!emailRequestIDs.isEmpty && selectedRequestIDs == emailRequestIDs)
     }
 
     private var emailCheckSummary: String {
         if emailChecker.states.values.contains(.signInRequired) {
-            return "QRZ sign-in is required. Choose QRZ Login to continue checking."
+            return "QRZ sign-in is needed to find published addresses. You can still draft an email and enter any address manually."
         }
         if emailChecker.states.values.contains(.unavailable) {
-            return "Some email checks failed. Use Check emails to retry; these requests stay unchecked."
+            return "Some address lookups failed. Retry Find QRZ emails, or enter addresses in the draft yourself."
         }
-        return "Only requests with a published QRZ email can be selected. No email? Use Reject · no email."
+        return "Select one or more requests. Published addresses are suggested, and missing addresses can be entered in the draft."
+    }
+
+    private var eligibleQRZReceiptRequests: [QRZIncomingConfirmation] {
+        appState.qrzIncomingRequests.filter {
+            IncomingContactReview.isValidQSODate($0.qsoDate) &&
+            QRZIncomingEmailEvidence.normalizedCall($0.callsign) != nil
+        }
     }
 
     private func updateEmailSelection() {
-        if selectAvailableEmails { selectedRequestIDs = emailEligibleIDs }
-        else { selectedRequestIDs.formIntersection(emailEligibleIDs) }
+        if selectAllRequests { selectedRequestIDs = emailRequestIDs }
+        else { selectedRequestIDs.formIntersection(emailRequestIDs) }
     }
 
     private func checkEmails() {
@@ -855,14 +1034,160 @@ struct QRZIncomingRequestsView: View {
         emailChecker.checkAll(outstanding.map(\.callsign))
     }
 
+    private func checkReceiptTimeHint(for request: QRZIncomingConfirmation) {
+        guard let result = appState.incomingReceiptTimeCandidates(request) else {
+            receiptProbeResults[request.id] = "Open this station's own log to search local contacts."
+            return
+        }
+        if result.records.isEmpty {
+                receiptProbeResults[request.id] = "No local-log match for Request Received \(result.time.prefix(4)) (HHMM) on 160M–6M. Seconds were ignored. No QSO was created or sent."
+        } else if result.records.count == 1, let record = result.records.first {
+            let actualTime = QSOIdentity.normalizedTime(
+                record["TIME_ON"].isEmpty ? record["TIME_OFF"] : record["TIME_ON"]
+            )
+            if record.isConfirmed {
+                if appState.qrzIncomingArchive.isCurrentlyReturned(request) {
+                    receiptProbeResults[request.id] = "Local QSO candidate — \(actualTime) UTC on \(record["BAND"]) is already marked confirmed. Request Received \(result.time.prefix(4)) (HHMM) is only a search hint and does not prove this Incoming request was matched. Check the QRZ result below."
+                } else {
+                    receiptProbeResults[request.id] = "Archived case only — local QSO \(actualTime) UTC on \(record["BAND"]) is already marked confirmed, but this request is absent from the latest QRZ Incoming list. No action was taken."
+                }
+            } else {
+                receiptProbeResults[request.id] = "Found local QSO \(actualTime) UTC on \(record["BAND"]) (\(record["MODE"])), matching Request Received \(result.time.prefix(4)) (HHMM). It is not marked confirmed. Verify details before sending anything."
+            }
+        } else {
+            let candidates = result.records.map { record in
+                "\(QSOIdentity.normalizedTime(record["TIME_ON"].isEmpty ? record["TIME_OFF"] : record["TIME_ON"])) UTC · \(record["BAND"]) · \(record["MODE"])"
+            }.joined(separator: " · ")
+            receiptProbeResults[request.id] = "Found \(result.records.count) local QSOs matching Request Received \(result.time.prefix(4)) (HHMM). Candidate details are \(candidates). Review each record because this is not proof of confirmation."
+        }
+    }
+
+    private func checkQRZReceiptTimeHint(for request: QRZIncomingConfirmation) {
+        guard qrzReceiptBatchTask == nil, !qrzReceiptChecks.contains(request.id) else { return }
+        qrzReceiptChecks.insert(request.id)
+        qrzReceiptResults[request.id] = nil
+        checkReceiptTimeHint(for: request)
+        Task {
+            qrzReceiptResults[request.id] = await runQRZReceiptCheck(for: request)
+            qrzReceiptChecks.remove(request.id)
+        }
+    }
+
+    private func checkAllEligibleQRZReceipts() {
+        guard qrzReceiptBatchTask == nil,
+              !QRZIncomingAutomaticScheduler.isRunning,
+              !QRZIncomingAutomaticScheduler.manualRunning,
+              qrzReceiptChecks.isEmpty,
+              !appState.isFetchingQRZIncoming,
+              !appState.isRejectingQRZIncoming,
+              appState.isOwnStationLogOpen else { return }
+        qrzReceiptBatchProgress = 0
+        qrzReceiptBatchTotal = 0
+        qrzReceiptBatchSummary = nil
+        stopQRZReceiptBatchRequested = false
+        QRZIncomingAutomaticScheduler.manualRunning = true
+        qrzReceiptBatchTask = Task { @MainActor in
+            var continueAfterProgress = false
+            defer {
+                QRZIncomingAutomaticScheduler.manualRunning = false
+                QRZIncomingAutomaticScheduler.recordManualCompletion()
+                qrzReceiptBatchTask = nil
+                if ProcessInfo.processInfo.arguments.contains("--process-eligible-qrz-incoming") {
+                    NSLog("YAAM QRZ Incoming batch: %@", qrzReceiptBatchSummary ?? "No batch result")
+                }
+                UserDefaults.standard.set(qrzReceiptBatchSummary ?? "Batch interrupted.", forKey: "qrzIncomingBatch.lastSummary")
+                if continueAfterProgress {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(3))
+                        guard appState.showQRZIncomingSheet, !stopQRZReceiptBatchRequested else { return }
+                        checkAllEligibleQRZReceipts()
+                    }
+                }
+            }
+            UserDefaults.standard.set("Refreshing QRZ Incoming", forKey: "qrzIncomingBatch.progress")
+            let batchProfileID = appState.activeStationProfileID
+            guard await appState.refreshQRZIncomingRequestsForAutomation() else {
+                qrzReceiptBatchSummary = "QRZ Incoming could not be refreshed. No contacts were processed."
+                return
+            }
+            do { try appState.reconcileUnverifiedLocalIncomingLinks() }
+            catch {
+                qrzReceiptBatchSummary = "Could not safely reconcile previous unverified links. No contacts were processed."
+                return
+            }
+            let requests = eligibleQRZReceiptRequests
+            qrzReceiptBatchTotal = requests.count
+            let startingIncomingCount = appState.qrzIncomingArchive.currentRequests.count
+            guard !requests.isEmpty else {
+                qrzReceiptBatchSummary = "QRZ Incoming refreshed. No current requests meet the same-date and hour/minute check. QRZ still lists \(startingIncomingCount) request(s)."
+                return
+            }
+            if !CredentialVault.isVaultSessionUnlocked {
+                let unlocked = await CredentialVault.authenticateWithBiometrics(
+                    reason: "Unlock YAAM to check the eligible QRZ Incoming requests against your logbook."
+                )
+                guard unlocked, CredentialVault.isVaultSessionUnlocked else {
+                    qrzReceiptBatchSummary = "Batch check stopped before processing any requests. Unlock the credential vault with Touch ID or your Mac password, then try again."
+                    return
+                }
+            }
+            var diagnostics: [String: String] = [:]
+            UserDefaults.standard.removeObject(forKey: "qrzIncomingBatch.diagnostics")
+            for request in requests {
+                guard !stopQRZReceiptBatchRequested else { break }
+                UserDefaults.standard.set("Checking \(qrzReceiptBatchProgress + 1) of \(requests.count): \(request.callsign)", forKey: "qrzIncomingBatch.progress")
+                qrzReceiptChecks.insert(request.id)
+                qrzReceiptResults[request.id] = nil
+                checkReceiptTimeHint(for: request)
+                let result = await runQRZReceiptCheck(for: request)
+                let diagnostic = result.hasPrefix("QRZ check unavailable")
+                    ? "QRZ lookup unavailable; no automatic recovery."
+                    : (result.hasPrefix("Congratulations") || result.hasPrefix("Recovered contact,")
+                        ? "Recovery attempted; inspect the QSL Hub and current Incoming status."
+                        : result)
+                diagnostics[request.recoveryKey] = "\(request.callsign) · \(request.qsoDate) · \(diagnostic)"
+                UserDefaults.standard.set(diagnostics, forKey: "qrzIncomingBatch.diagnostics")
+                qrzReceiptResults[request.id] = result
+                qrzReceiptChecks.remove(request.id)
+                qrzReceiptBatchProgress += 1
+                UserDefaults.standard.set("Checked \(qrzReceiptBatchProgress) of \(requests.count)", forKey: "qrzIncomingBatch.progress")
+            }
+            qrzReceiptChecks.subtract(requests.map(\.id))
+            let stopped = stopQRZReceiptBatchRequested && qrzReceiptBatchProgress < requests.count
+            let refreshedAfterChecks: Bool
+            if appState.activeStationProfileID == batchProfileID {
+                refreshedAfterChecks = await appState.refreshQRZIncomingRequestsForAutomation()
+                if refreshedAfterChecks { try? appState.reconcileUnverifiedLocalIncomingLinks() }
+            } else {
+                refreshedAfterChecks = false
+            }
+            let pendingAfter = appState.qrzIncomingArchive.currentRequests.count
+            let checkedKeys = Set(requests.prefix(qrzReceiptBatchProgress).map(\.recoveryKey))
+            let checkedStillPending = appState.qrzIncomingArchive.currentRequests.filter {
+                checkedKeys.contains($0.recoveryKey)
+            }.count
+            let removed = max(0, checkedKeys.count - checkedStillPending)
+            continueAfterProgress = !stopped && refreshedAfterChecks && removed > 0 &&
+                !eligibleQRZReceiptRequests.isEmpty
+            let pendingSummary = refreshedAfterChecks
+                ? "QRZ Incoming now lists \(pendingAfter) request(s), with \(checkedStillPending) of the \(requests.count) checked requests still pending."
+                : "QRZ Incoming could not be refreshed after the checks, so its current count is unverified (last successful count \(startingIncomingCount))."
+            let removalSummary = refreshedAfterChecks ? "\(removed) checked request(s) no longer appear in Incoming." : "Request removal remains unverified."
+            qrzReceiptBatchSummary = "\(stopped ? "Stopped" : "Finished") \(qrzReceiptBatchProgress) of \(requests.count) current eligible request(s). \(removalSummary) \(pendingSummary) Check each destination in the QSL Hub."
+        }
+    }
+
+    private func runQRZReceiptCheck(for request: QRZIncomingConfirmation) async -> String {
+        await appState.processCurrentQRZIncomingRequest(request)
+    }
+
     var body: some View {
-        let eligibleIDs = emailEligibleIDs
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("QRZ Incoming Confirmation Requests", systemImage: "tray.and.arrow.down.fill")
                         .font(.title3.weight(.bold))
-                    Text("Compare every request with your log. Missing or inconsistent contacts need actual details and explicit verification before preparing LoTW, QRZ and Club Log.")
+                    Text("Compare each request with QRZ and your log. A unique confirmed local QSO can be submitted using its actual logged time and band when QRZ has no entry for that call and date. Completion requires a fresh Incoming check.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -880,7 +1205,7 @@ struct QRZIncomingRequestsView: View {
             }
 
             HStack(spacing: 10) {
-                incomingSummary(title: "Saved cases", value: appState.qrzIncomingRequests.count, color: .blue, icon: "tray.full.fill")
+                incomingSummary(title: "QRZ Incoming", value: appState.qrzIncomingRequests.count, color: .blue, icon: "tray.full.fill")
                 incomingSummary(title: "To review", value: outstanding.count, color: .orange, icon: "envelope.badge.fill")
                 incomingSummary(
                     title: "Local candidates",
@@ -890,15 +1215,17 @@ struct QRZIncomingRequestsView: View {
                 )
             }
 
+            Label("1. Ask for exact QSO details by email", systemImage: "envelope.badge")
+                .font(.subheadline.weight(.semibold))
+
             HStack(spacing: 10) {
-                Button(allEmailRecipientsSelected ? "Clear selection" : "Select all with email") {
+                Button(allEmailRecipientsSelected ? "Clear selection" : "Select all requests") {
                     if allEmailRecipientsSelected {
-                        selectAvailableEmails = false
+                        selectAllRequests = false
                         selectedRequestIDs.removeAll()
                     } else {
-                        selectAvailableEmails = true
+                        selectAllRequests = true
                         updateEmailSelection()
-                        checkEmails()
                     }
                 }
                 .disabled(outstanding.isEmpty || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
@@ -910,10 +1237,10 @@ struct QRZIncomingRequestsView: View {
                     emailBatch = QRZIncomingEmailBatch(requests: outstanding, selectedIDs: selectedRequestIDs,
                         states: emailChecker.states, profileID: appState.activeStationProfileID)
                 } label: {
-                    Label("Email selected", systemImage: "envelope.stack.fill")
+                    Label("Prepare selected emails", systemImage: "envelope.stack.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedRequestIDs.intersection(eligibleIDs).isEmpty || emailChecker.checkingCall != nil || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
+                .disabled(selectedRequestIDs.intersection(emailRequestIDs).isEmpty || emailChecker.checkingCall != nil || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
             }
 
             HStack(spacing: 8) {
@@ -924,12 +1251,68 @@ struct QRZIncomingRequestsView: View {
                 } else {
                     Text(emailCheckSummary)
                     Spacer(minLength: 0)
-                    Button("Check emails") { checkEmails() }
+                    Button("Find QRZ emails") { checkEmails() }
                         .disabled(outstanding.isEmpty || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
                 }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("2. Check all eligible contacts", systemImage: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Checks requests against QRZ and your log. A unique confirmed local QSO uses its actual logged time, band, mode and frequency, even when the request arrived on a different day. YAAM checks for existing QRZ entries before submitting and verifies Incoming afterward.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if qrzReceiptBatchTask != nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(qrzReceiptBatchTotal == 0
+                             ? "Refreshing QRZ Incoming..."
+                             : "Checking \(qrzReceiptBatchProgress + 1) of \(qrzReceiptBatchTotal)")
+                            .font(.caption.monospacedDigit())
+                        Button("Stop after this contact") { stopQRZReceiptBatchRequested = true }
+                    }
+                } else {
+                    Button {
+                        checkAllEligibleQRZReceipts()
+                    } label: {
+                        Label("Check all eligible (\(eligibleQRZReceiptRequests.count))", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(QRZIncomingAutomaticScheduler.isRunning || !appState.isOwnStationLogOpen
+                        || !qrzReceiptChecks.isEmpty
+                        || appState.isFetchingQRZIncoming
+                        || appState.isRejectingQRZIncoming)
+                    .help("Refresh QRZ Incoming and check current requests with valid callsigns and QSO dates.")
+                }
+            }
+            .padding(10)
+            .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Automatically check QRZ Incoming every 30 minutes", isOn: $automaticIncomingChecks)
+                Text("Runs while YAAM is open, the station log is active and the credential vault is unlocked. Checks pause during other contact processing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !automaticIncomingStatus.isEmpty {
+                    Text(automaticIncomingStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+
+            if let qrzReceiptBatchSummary {
+                Text(qrzReceiptBatchSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if appState.isRejectingQRZIncoming {
                 HStack(spacing: 8) {
@@ -957,15 +1340,15 @@ struct QRZIncomingRequestsView: View {
                                 Toggle("Select \(request.callsign)", isOn: Binding(
                                     get: { selectedRequestIDs.contains(request.id) },
                                     set: { selected in
-                                        selectAvailableEmails = false
-                                        if selected && emailEligibleIDs.contains(request.id) { selectedRequestIDs.insert(request.id) }
+                                        selectAllRequests = false
+                                        if selected && emailRequestIDs.contains(request.id) { selectedRequestIDs.insert(request.id) }
                                         else { selectedRequestIDs.remove(request.id) }
                                     }
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.checkbox)
-                                .disabled(!eligibleIDs.contains(request.id) || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
-                                .help("Selection requires a published QRZ email and a request needing details.")
+                                .disabled(!emailRequestIDs.contains(request.id) || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
+                                .help("Select any request that needs follow-up. Missing email addresses can be entered in the next step.")
                             }
                             Image(systemName: "exclamationmark.circle.fill")
                                 .foregroundStyle(Color.orange)
@@ -974,10 +1357,14 @@ struct QRZIncomingRequestsView: View {
                                 Text("QSO \(request.qsoDate.isEmpty ? "date not reported" : request.qsoDate) · requested \(request.requestedAt.isEmpty ? "unknown" : request.requestedAt)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                if !appState.qrzIncomingArchive.lastReturnedKeys.contains(request.recoveryKey) {
-                                    Text("Saved recovery case · no current QRZ request shown").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text(needsReview[request.id] == false ? "Saved locally · open Review for LoTW / QRZ / Club Log progress." :
+                                QRZIncomingReceiptTimeHint(
+                                    request: request,
+                                    result: receiptProbeResults[request.id],
+                                    qrzResult: qrzReceiptResults[request.id],
+                                    enabled: appState.isOwnStationLogOpen && !appState.isFetchingQRZIncoming && !appState.isRejectingQRZIncoming,
+                                    onCheck: { checkReceiptTimeHint(for: request) }
+                                )
+                                Text(needsReview[request.id] == false ? "Saved locally · open Review for LoTW / QRZ / eQSL / Club Log progress." :
                                      (localCandidateIDs.contains(request.id) ? "Local call/date candidate — details still need review." : "No call/date candidate. Obtain actual details before adding anything."))
                                     .font(.caption)
                                     .foregroundStyle(Color.orange)
@@ -988,7 +1375,25 @@ struct QRZIncomingRequestsView: View {
                             Spacer()
                         }
                         HStack(spacing: 8) {
-                            Button("Review…") { requestToReview = request }
+                            Button("Review QSO…") { requestToReview = request }
+                            Button {
+                                checkQRZReceiptTimeHint(for: request)
+                            } label: {
+                                if qrzReceiptChecks.contains(request.id) {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("Check QRZ", systemImage: "magnifyingglass")
+                                }
+                            }
+                            .disabled(!appState.isOwnStationLogOpen
+                                || IncomingContactReview.requestedTimeHint(requestedAt: request.requestedAt, qsoDate: request.qsoDate) == nil
+                                || qrzReceiptChecks.contains(request.id)
+                                || qrzReceiptBatchTask != nil
+                                || appState.isFetchingQRZIncoming
+                                || appState.isRejectingQRZIncoming)
+                            .help(IncomingContactReview.requestedTimeHint(requestedAt: request.requestedAt, qsoDate: request.qsoDate) == nil
+                                ? "Available when the QSO date matches the request-received date."
+                                : "A unique confirmed local QSO uses its actual logged time, band, mode and frequency. YAAM checks for existing QRZ entries before upload and checks Incoming again afterward.")
                             Button {
                                 emailChecker.check(request.callsign)
                             } label: {
@@ -1000,6 +1405,10 @@ struct QRZIncomingRequestsView: View {
                             }
                             .disabled(emailChecker.checkingCall != nil || appState.isFetchingQRZIncoming || appState.isRejectingQRZIncoming)
                             .help("Check only this operator's published QRZ profile email. A login, network or parsing failure stays unknown.")
+                            Spacer(minLength: 0)
+                        }
+
+                        HStack(spacing: 8) {
                             Group {
                                 Button {
                                     appState.draftIncomingQRZDetailsEmail(for: request)
@@ -1008,12 +1417,12 @@ struct QRZIncomingRequestsView: View {
                                         ProgressView()
                                             .controlSize(.small)
                                     } else {
-                                        Label("Compose Email", systemImage: "square.and.pencil")
+                                        Label("Ask for details", systemImage: "square.and.pencil")
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(appState.incomingEmailLookupCallsign != nil || emailChecker.status(for: request.callsign).permitsMissingEmailRejection)
-                                .help("Prepare an editable email requesting the missing QSO details")
+                                .disabled(appState.incomingEmailLookupCallsign != nil)
+                                .help("Draft an email asking for the exact UTC QSO date and time, band or frequency, and mode. Enter any address manually if needed.")
                             }
 
                             Button(role: .destructive) {
@@ -1064,6 +1473,7 @@ struct QRZIncomingRequestsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Menu("Recovery cases") {
+                    Button("View saved recovery cases…") { showSavedCases = true }
                     Button("Recover a contact already handled on QRZ…") { showPastRecovery = true }
                     Button("Archive selected cases locally") {
                         for request in appState.qrzIncomingRequests where selectedRequestIDs.contains(request.id) {
@@ -1077,14 +1487,14 @@ struct QRZIncomingRequestsView: View {
         }
         .padding(20)
         .frame(
-            minWidth: 760,
-            idealWidth: 980,
+            minWidth: 920,
+            idealWidth: 1120,
             maxWidth: .infinity,
             minHeight: 500,
             idealHeight: 680,
             maxHeight: .infinity
         )
-        .resizablePresentation(minWidth: 760, minHeight: 500)
+        .resizablePresentation(minWidth: 920, minHeight: 500)
         .alert("Recover a contact already handled on QRZ", isPresented: $showPastRecovery) {
             TextField("Worked callsign", text: $pastRecoveryCall)
             Button("Review actual details") {
@@ -1102,8 +1512,20 @@ struct QRZIncomingRequestsView: View {
         }
         .onAppear {
             refreshLocalReviewState()
-            if appState.qrzIncomingRequests.isEmpty { appState.fetchQRZIncomingRequests() }
-            else { checkEmails() }
+            if QRZIncomingLaunchAutomation.isPending { return }
+            appState.fetchQRZIncomingRequests()
+        }
+        .task {
+            guard QRZIncomingLaunchAutomation.consumeRequest() else { return }
+            while (appState.isIncomingRecoveryBusy || appState.isFetchingQRZIncoming) && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            guard appState.isOwnStationLogOpen else {
+                qrzReceiptBatchSummary = "The station's master log could not be loaded. No requests were processed."
+                return
+            }
+            checkAllEligibleQRZReceipts()
         }
         .onChange(of: appState.qrzIncomingRequests) { _, _ in
             refreshLocalReviewState()
@@ -1120,6 +1542,14 @@ struct QRZIncomingRequestsView: View {
                 detailsAfterReview = request; requestToReview = nil
             }).environmentObject(appState)
         }
+        .sheet(isPresented: $showSavedCases, onDismiss: {
+            if let request = savedCaseToReview {
+                savedCaseToReview = nil
+                requestToReview = request
+            }
+        }) {
+            savedCasesView
+        }
         .sheet(isPresented: $showEmailQRZLogin, onDismiss: { emailChecker.reset(); checkEmails() }) {
             QRZLoginView().environmentObject(appState)
         }
@@ -1132,20 +1562,26 @@ struct QRZIncomingRequestsView: View {
                 .environmentObject(appState)
         }
         .onChange(of: appState.activeStationProfileID) { _, _ in
+            savedCaseToReview = nil
+            showSavedCases = false
             refreshLocalReviewState()
             emailChecker.reset()
             rejectionContext = nil
             emailBatch = nil
-            selectAvailableEmails = false
+            selectAllRequests = false
             selectedRequestIDs.removeAll()
             checkEmails()
+            if !appState.isFetchingQRZIncoming { appState.fetchQRZIncomingRequests() }
         }
         .onChange(of: appState.isFetchingQRZIncoming) { _, fetching in
             if fetching { emailChecker.reset() }
             else { checkEmails() }
         }
         .onChange(of: emailChecker.states) { _, _ in updateEmailSelection() }
-        .onDisappear { emailChecker.reset() }
+        .onDisappear {
+            stopQRZReceiptBatchRequested = true
+            emailChecker.reset()
+        }
         .sheet(item: $rejectionContext) { context in
             QRZRejectRequestSheet(request: context.request,
                 initialReason: context.missingEmail ? "Other" : "Not in my logbook",
@@ -1158,6 +1594,44 @@ struct QRZIncomingRequestsView: View {
                 appState.rejectQRZIncomingRequest(context.request, reason: reason, comments: comments)
             }
         }
+    }
+
+    private var savedCasesView: some View {
+        let visibleKeys = Set(appState.qrzIncomingRequests.map(\.recoveryKey))
+        let saved = appState.qrzIncomingArchive.requests.filter {
+            !visibleKeys.contains($0.recoveryKey)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Saved recovery cases").font(.title2.bold())
+                Spacer()
+                Button("Done") { showSavedCases = false }
+            }
+            Text("These cases are stored locally and are outside the current Incoming list.")
+                .font(.callout).foregroundStyle(.secondary)
+            if saved.isEmpty {
+                ContentUnavailableView("No saved recovery cases", systemImage: "tray")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(saved) { request in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(request.callsign).font(.headline.monospaced())
+                            Text(request.qsoDate.isEmpty ? "Date unknown" : request.qsoDate)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Review…") {
+                            savedCaseToReview = request
+                            showSavedCases = false
+                        }
+                        Button("Archive locally") { appState.archiveQRZIncomingRecovery(request) }
+                    }
+                }.listStyle(.inset)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 480, idealWidth: 620, minHeight: 340, idealHeight: 480)
     }
 
     private func incomingSummary(title: String, value: Int, color: Color, icon: String) -> some View {
@@ -1176,6 +1650,48 @@ struct QRZIncomingRequestsView: View {
         .padding(10)
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(color.opacity(0.2)))
+    }
+}
+
+private struct QRZIncomingReceiptTimeHint: View {
+    let request: QRZIncomingConfirmation
+    let result: String?
+    let qrzResult: String?
+    let enabled: Bool
+    let onCheck: () -> Void
+
+    private var time: String? {
+        IncomingContactReview.requestedTimeHint(requestedAt: request.requestedAt, qsoDate: request.qsoDate)
+    }
+
+    var body: some View {
+        if let time {
+            VStack(alignment: .leading, spacing: 3) {
+                Label("2. Check for the QSO", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                Text("The dates match. Request Received \(time.prefix(2)):\(time.dropFirst(2).prefix(2)) is when the request arrived, so it is only a search hint. YAAM compares UTC QSO times across 160M–6M, ignoring seconds. A unique matching local QSO must already be marked confirmed before it can be submitted.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("Search my log", action: onCheck)
+                        .disabled(!enabled)
+                        .help("Search only existing station-log records at the received timestamp across 160M through 6M. Nothing is fabricated or uploaded.")
+                    if let result {
+                        Text(result)
+                            .font(.caption)
+                            .foregroundStyle(result.hasPrefix("Congratulations") ? .green : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let qrzResult {
+                    Text(qrzResult)
+                        .font(.caption)
+                        .foregroundStyle(qrzResult.hasPrefix("Congratulations") ? .green :
+                            (qrzResult.hasPrefix("Recovered contact,") ? .orange : .secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }
 

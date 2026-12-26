@@ -441,6 +441,49 @@ nonisolated enum ConfirmationDownloadService {
         return confirmed ? .confirmed : .uploadedPending
     }
 
+    /// Read-only QRZ lookup for all supported bands at one request-time hint.
+    /// This fetches existing ADIF records and never submits a QSO.
+    static func fetchQRZReceiptRecords(callsign: String, qsoDate: String, apiKey: String, userAgent: String, allDates: Bool = false) async throws -> [[String: String]] {
+        let call = QSOIdentity.clean(callsign)
+        let date = QSOIdentity.normalizedDate(qsoDate)
+        guard call.range(of: #"^[A-Z0-9/]{3,}$"#, options: .regularExpression) != nil, date.count == 8,
+              let endpoint = URL(string: "https://logbook.qrz.com/api") else {
+            throw ConfirmationDownloadError.service("The callsign or QSO date is invalid.")
+        }
+        let day = serviceDate(date, dayOffset: 0, separator: "-")
+        var options = ["TYPE:ADIF", "STATUS:ALL", "CALL:\(call)", "MAX:100"]
+        if !allDates { options.append("BETWEEN:\(day)+\(day)") }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 90)
+        request.httpMethod = "POST"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = formBody([
+            URLQueryItem(name: "KEY", value: apiKey),
+            URLQueryItem(name: "ACTION", value: "FETCH"),
+            URLQueryItem(name: "OPTION", value: options.joined(separator: ","))
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTP(response)
+        guard let raw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned an unreadable response.")
+        }
+        let reply = parseQRZResponse(raw)
+        if reply.result != "OK" {
+            let noRecords = reply.count == 0 && (reply.reason.localizedCaseInsensitiveContains("no record") ||
+                reply.reason.localizedCaseInsensitiveContains("not found") || (reply.reason.isEmpty && reply.adif.isEmpty))
+            if noRecords { return [] }
+            throw ConfirmationDownloadError.service(reply.reason.isEmpty ? "QRZ Logbook returned RESULT=\(reply.result)." : "QRZ Logbook: \(reply.reason)")
+        }
+        if reply.count >= 100 {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned a full 100-record result for this date. The result may be incomplete.")
+        }
+        let (_, records) = parseADIF(content: reply.adif)
+        if (reply.count > 0 && records.isEmpty) || reply.count > records.count {
+            throw ConfirmationDownloadError.invalidResponse("QRZ returned an incomplete or unreadable result.")
+        }
+        return records
+    }
+
     private static func couldBeTargetQSO(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
         guard QSOIdentity.clean(lhs["CALL"] ?? "") == QSOIdentity.clean(rhs["CALL"] ?? ""),
               !QSOIdentity.clean(lhs["CALL"] ?? "").isEmpty else { return false }
@@ -969,8 +1012,11 @@ extension AppState {
             let unavailable = TargetedProviderCheckState.unavailable("Unlock the credential vault to check QRZ and LoTW.")
             return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
         }
-        guard !isSyncingAPI, !isUnifiedSyncRunning else {
-            let unavailable = TargetedProviderCheckState.unavailable("Another confirmation sync is running. Try again when it finishes.")
+        guard !isSyncingAPI, !isUnifiedSyncRunning, !isAutoPi8LogbookSyncRunning else {
+            let reason = isAutoPi8LogbookSyncRunning
+                ? "The AutoPi8 Hub is updating the log. Try the confirmation check again when it finishes."
+                : "Another confirmation sync is running. Try again when it finishes."
+            let unavailable = TargetedProviderCheckState.unavailable(reason)
             return TargetedQSOConfirmationCheck(lotw: unavailable, qrz: unavailable)
         }
         isSyncingAPI = true
@@ -1141,11 +1187,16 @@ extension AppState {
             completion?(ConfirmationSyncSummary())
             return
         }
-        guard !isSyncingAPI else {
+        guard !isSyncingAPI, !isAutoPi8LogbookSyncRunning else {
             appendLog("Confirmation sync is already running.")
             if showCompletionAlert {
-                alertTitle = "Confirmation Sync In Progress"
-                alertMessage = "The current LoTW/QRZ sync is still running. Its result will appear as soon as it finishes."
+                if isAutoPi8LogbookSyncRunning {
+                    alertTitle = "Log Sync In Progress"
+                    alertMessage = "The AutoPi8 Hub is updating the log. Try confirmation sync again when it finishes."
+                } else {
+                    alertTitle = "Confirmation Sync In Progress"
+                    alertMessage = "The current LoTW/QRZ sync is still running. Its result will appear as soon as it finishes."
+                }
                 showAlert = true
             }
             completion?(ConfirmationSyncSummary())

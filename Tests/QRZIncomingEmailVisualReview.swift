@@ -10,18 +10,32 @@ import WebKit
     static func browserLikeRequest(url: URL, timeoutInterval: TimeInterval) -> URLRequest { URLRequest(url: url) }
 }
 @MainActor enum QRZSessionStore { static func restoreToWebKit(completion: (() -> Void)? = nil) { completion?() } }
-struct QSORecordModel { }
+struct QSORecordModel {
+    var fields: [String: String] = [:]
+    var isConfirmed = false
+    subscript(_ key: String) -> String { fields[key] ?? "" }
+}
 struct EmailHistoryEntry {
     let callsign: String; let kind: String?; let status: String; let date: Date
 }
 enum FixtureSound { case success, failure }
-enum IncomingContactReview { static func clean(_ call: String) -> String { call.uppercased() } }
+@MainActor enum CredentialVault {
+    static let isVaultSessionUnlocked = true
+    static func authenticateWithBiometrics(reason: String) async -> Bool { false }
+}
+@MainActor enum QRZIncomingLaunchAutomation {
+    static let isPending = false
+    static func consumeRequest() -> Bool { false }
+}
 @MainActor final class AppState: ObservableObject {
     @Published var activeStationProfileID: UUID? = UUID()
     @Published var qrzIncomingStatus = "Visual fixture · no services"
     @Published var showIncomingEmailComposer = false
     let qsoRecordsRevision = 0
+    let qsoRecords: [QSORecordModel] = []
+    let isIncomingRecoveryBusy = false
     let currentStationCallsign = "ZZ0TEST"
+    let isOwnStationLogOpen = true
     let isSMTPConfigured = true
     let emailHistory: [EmailHistoryEntry] = []
     func resolveFirstName(for call: String) -> String { call }
@@ -33,11 +47,24 @@ enum IncomingContactReview { static func clean(_ call: String) -> String { call.
     let isFetchingQRZIncoming = false, isRejectingQRZIncoming = false
     let rejectingQRZIncomingID: String? = nil, incomingEmailLookupCallsign: String? = nil
     let qrzIncomingRequests = ["ZZ1TEST", "ZZ2TEST", "ZZ3TEST", "ZZ4TEST", "ZZ5TEST"].enumerated().map {
-        QRZIncomingConfirmation(callsign: $0.element, qsoDate: "2026-10-20", requestedAt: "2026-10-24", rawSummary: "Fixture", qsoID: String(42 + $0.offset))
+        QRZIncomingConfirmation(callsign: $0.element, qsoDate: "2026-10-20",
+            requestedAt: $0.offset == 0 ? "2026-10-20 17:08:37" : "2026-10-24", rawSummary: "Fixture", qsoID: String(42 + $0.offset))
     }
-    var qrzIncomingArchive: QRZIncomingRecoveryArchive { var archive = QRZIncomingRecoveryArchive(); archive.refresh(qrzIncomingRequests); return archive }
+    var qrzIncomingArchive: QRZIncomingRecoveryArchive {
+        var archive = QRZIncomingRecoveryArchive()
+        archive.refresh(qrzIncomingRequests)
+        archive.retain(QRZIncomingConfirmation(callsign: "ZZ0OLD", qsoDate: "2026-10-01",
+            requestedAt: "", rawSummary: "Historical fixture", qsoID: "old"))
+        return archive
+    }
+    func refreshQRZIncomingRequestsForAutomation() async -> Bool { false }
+    func recoverConfirmedQRZIncomingReceipt(_ match: QRZIncomingReceiptBandMatch, request: QRZIncomingConfirmation, expectedProfileID: UUID) async -> String { "Fixture" }
+    func saveConfirmedLocalQRZIncomingReceipt(_ candidate: QSORecordModel, request: QRZIncomingConfirmation, expectedProfileID: UUID) throws -> QSORecordModel { candidate }
+    func uploadAndVerifyRecoveredLocalQRZIncomingReceipt(_ record: QSORecordModel, request: QRZIncomingConfirmation, expectedProfileID: UUID) async -> String { "Fixture" }
     func incomingRecoveryRecord(_ request: QRZIncomingConfirmation) -> QSORecordModel? { nil }
     func hasIncomingCandidate(for request: QRZIncomingConfirmation) -> Bool { false }
+    func incomingReceiptTimeCandidates(_ request: QRZIncomingConfirmation) -> (time: String, records: [QSORecordModel])? { nil }
+    func checkQRZIncomingReceipt(_ request: QRZIncomingConfirmation) async -> QRZIncomingReceiptCheck { .checked(matches: [], sameDayCandidates: []) }
     func fetchQRZIncomingRequests() { }
     func draftIncomingQRZDetailsEmail(for request: QRZIncomingConfirmation) { }
     func archiveQRZIncomingRecovery(_ request: QRZIncomingConfirmation) { }
@@ -62,7 +89,7 @@ extension View { func resizablePresentation(minWidth: CGFloat, minHeight: CGFloa
 }
 @main struct IncomingEmailVisualReview {
     @MainActor static func main() {
-        _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory)
+        _ = NSApplication.shared; NSApp.setActivationPolicy(.regular)
         let appState = AppState()
         let checker = QRZIncomingEmailChecker(initialStates: ["ZZ1TEST": .notPublished, "ZZ2TEST": .available("fixture@example.org"), "ZZ3TEST": .unavailable, "ZZ5TEST": .signInRequired], lookup: { call in call == "ZZ5TEST" ? .signInRequired : .unavailable })
         let root = QRZIncomingRequestsView(emailChecker: checker).environmentObject(appState)

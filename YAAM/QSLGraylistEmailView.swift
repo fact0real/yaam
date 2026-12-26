@@ -157,8 +157,8 @@ struct QSLGraylistEmailView: View {
         guard !prepared else { return }
         prepared = true
         drafts = recipients.map { recipient in
-            let message = appState.confirmationRequestMessage(callsign: recipient.id,
-                templateName: "LoTW/QRZ Confirmation Request", qsos: recipient.records)
+            let message = QSLGraylistMail.graylistNotice(callsign: recipient.id,
+                contactCount: recipient.records.count, stationCall: appState.currentStationCallsign)
             return GraylistEmailDraft(recipient: recipient, email: recipient.email,
                                       subject: message.subject, body: message.body,
                                       selected: previousEmail(recipient.id) == nil)

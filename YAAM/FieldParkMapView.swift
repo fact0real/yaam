@@ -18,10 +18,10 @@ public struct FieldParkMapView: View {
 
     @State private var searchQuery: String = ""
     @State private var selectedPark: ParkDirectoryEntry?
-    @State private var mapRegion = MKCoordinateRegion(
+    @State private var mapPosition = MapCameraPosition.region(MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 0, longitude: 0), // Neutral world view
         span: MKCoordinateSpan(latitudeDelta: 120.0, longitudeDelta: 300.0)
-    )
+    ))
 
     public init() {}
 
@@ -162,34 +162,36 @@ public struct FieldParkMapView: View {
 
     // MARK: - Map View
     private var mapView: some View {
-        Map(coordinateRegion: $mapRegion, annotationItems: directory.entries) { park in
-            MapAnnotation(coordinate: park.coordinate) {
-                Button {
-                    selectPark(park)
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: park.program.icon)
-                            .font(.system(size: selectedPark?.id == park.id ? 18 : 12))
-                            .foregroundStyle(selectedPark?.id == park.id ? .white : (park.program == .pota ? .green : .orange))
-                            .padding(selectedPark?.id == park.id ? 6 : 4)
-                            .background(
-                                selectedPark?.id == park.id ? Color.accentColor : Color.black.opacity(0.7),
-                                in: Circle()
-                            )
-                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                            .shadow(radius: 3)
+        Map(position: $mapPosition) {
+            ForEach(directory.entries) { park in
+                Annotation(park.reference, coordinate: park.coordinate, anchor: .center) {
+                    Button {
+                        selectPark(park)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: park.program.icon)
+                                .font(.system(size: selectedPark?.id == park.id ? 18 : 12))
+                                .foregroundStyle(selectedPark?.id == park.id ? .white : (park.program == .pota ? .green : .orange))
+                                .padding(selectedPark?.id == park.id ? 6 : 4)
+                                .background(
+                                    selectedPark?.id == park.id ? Color.accentColor : Color.black.opacity(0.7),
+                                    in: Circle()
+                                )
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                .shadow(radius: 3)
 
-                        if selectedPark?.id == park.id {
-                            Text(park.reference)
-                                .font(.system(size: 9, weight: .black, design: .monospaced))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 3))
-                                .foregroundStyle(.white)
+                            if selectedPark?.id == park.id {
+                                Text(park.reference)
+                                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 3))
+                                    .foregroundStyle(.white)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -286,10 +288,10 @@ public struct FieldParkMapView: View {
             MaidenheadGridEngine.boundingBox(for: $0.grid) != nil || (Double($0.latitude) != nil && Double($0.longitude) != nil)
         }) == true else { return }
         let center = currentStationCoord
-        mapRegion = MKCoordinateRegion(
+        mapPosition = .region(MKCoordinateRegion(
             center: center,
             span: MKCoordinateSpan(latitudeDelta: 5.0, longitudeDelta: 5.0)
-        )
+        ))
     }
 
     private func selectPark(_ park: ParkDirectoryEntry) {
@@ -300,10 +302,10 @@ public struct FieldParkMapView: View {
     private func zoomToPark(_ park: ParkDirectoryEntry) {
         guard park.latitude != 0.0 || park.longitude != 0.0 else { return }
         withAnimation {
-            mapRegion = MKCoordinateRegion(
+            mapPosition = .region(MKCoordinateRegion(
                 center: CLLocationCoordinate2D(latitude: park.latitude, longitude: park.longitude),
                 span: MKCoordinateSpan(latitudeDelta: 1.5, longitudeDelta: 1.5)
-            )
+            ))
         }
     }
 }

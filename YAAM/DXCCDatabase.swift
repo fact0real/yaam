@@ -8,7 +8,7 @@
 
 import Foundation
 
-public struct DXCCEntityInfo: Equatable, Hashable, Sendable {
+public nonisolated struct DXCCEntityInfo: Equatable, Hashable, Sendable {
     public let entityName: String
     public let countryCode: String
     public let flagEmoji: String

@@ -32,7 +32,13 @@ struct TransmitShutdownRegression {
         let xiegu = Xiegu6100Driver.shared, rig = RigControlEngine.shared, tci = TCIClient.shared
         check("nothing is transmitting at first", TransmitShutdown.transmitting.isEmpty, TransmitShutdown.transmitting.joined(separator: ", "))
 
-        tx500.isConnected = true; fx4cr.isConnected = true; icom.isConnected = true; xiegu.isConnected = true
+        tx500.isConnected = true
+        // The FX-4CR starts with an unverified USB RTS-release state. Set up this
+        // mock over Bluetooth so the test exercises the PTT registry after a
+        // valid non-USB connection instead of bypassing the real safety gate.
+        fx4cr.connect(port: "/dev/stand-in", type: .bluetooth)
+        fx4cr.isConnected = true
+        icom.isConnected = true; xiegu.isConnected = true
         tx500.setPTT(true); fx4cr.setPTT(true); icom.setPTT(true); xiegu.setPTT(true)
         rig.isPTT = true
         tci.isPTTActive = true

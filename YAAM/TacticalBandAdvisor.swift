@@ -95,19 +95,7 @@ public final class TacticalBandAdvisor: ObservableObject {
     @Published public private(set) var bandSnapshots: [String: BandActivitySnapshot] = [:]
 
     // Standard Digital Calling Frequencies
-    public static let digitalFrequenciesHz: [String: UInt64] = [
-        "160M": 1_840_000,
-        "80M": 3_573_000,
-        "60M": 5_357_000,
-        "40M": 7_074_000,
-        "30M": 10_136_000,
-        "20M": 14_074_000,
-        "17M": 18_100_000,
-        "15M": 21_074_000,
-        "12M": 24_915_000,
-        "10M": 28_074_000,
-        "6M": 50_313_000
-    ]
+    public static let digitalFrequenciesHz = FT8StandardFrequency.hertzByBand
 
     // Internal tracking: each decode once (its id, when it was received, SNR)
     private var decodesHistory: [String: [(id: UUID, at: Date, snr: Double)]] = [:]

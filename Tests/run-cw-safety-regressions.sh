@@ -56,7 +56,7 @@ run TransmitIdentityRegression YAAM/TransmitIdentity.swift YAAM/GridLocator.swif
 for name in BandAdvisorDecodeCountRegression BandAdvisorClusterRegression DXSpotHugeFrequencyRegression
 do
     run "$name" YAAM/TacticalBandAdvisor.swift YAAM/OperatorModels.swift YAAM/AmateurBandSettings.swift \
-        YAAM/PortableActivity.swift YAAM/DXCCDatabase.swift YAAM/CountryFlagEngine.swift YAAM/CountryNameNormalizer.swift \
+        YAAM/PortableActivity.swift YAAM/FT8StandardFrequency.swift YAAM/DXCCDatabase.swift YAAM/CountryFlagEngine.swift YAAM/CountryNameNormalizer.swift \
         YAAM/FrequencyBounds.swift
 done
 fi
